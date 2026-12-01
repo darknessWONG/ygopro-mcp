@@ -268,6 +268,9 @@ export async function decide({ prompt, state, memory = {}, config }) {
   if (prompt.chainForced) {
     return { ask: true, reason: 'chain forced', mode: cfg.mode, type, windowType, results: [], elapsedMs: 0, configErrors: errors, uncovered: false };
   }
+  if (prompt.canDecline === false) {
+    return { ask: true, reason: 'prompt cannot be declined', mode: cfg.mode, type, windowType, results: [], elapsedMs: 0, configErrors: errors, uncovered: false };
+  }
   if (uncovered && cfg.defaultAskWhenUncovered) {
     return { ask: true, reason: 'no strategy claims this window', mode: cfg.mode, type, windowType, results: [], elapsedMs: 0, configErrors: errors, uncovered: true };
   }
