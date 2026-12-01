@@ -1,13 +1,13 @@
 # ygopro-mcp
 
-把 **YGOPro 客户端**接到 **MCP（Model Context Protocol）**：LLM / agent 通过 20 个 MCP 工具，
+把 **YGOPro 客户端**接到 **MCP（Model Context Protocol）**：LLM / agent 通过 22 个 MCP 工具，
 用「语义动作」打牌——不用拼 CTOS/STOC 二进制帧，也不需要用像素点屏幕。
 
 ```
    LLM / agent（MCP 宿主）
         │  MCP over stdio (JSON-RPC)
         ▼
-   bridge/mcp-server.mjs        薄桥：20 个工具 → HTTP
+   bridge/mcp-server.mjs        薄桥：22 个工具 → HTTP
         │  HTTP 127.0.0.1:7788（房主）/ 7789（客机）
         ▼
    带控制层的 YGOPro 客户端      进程内 HTTP server + 动作编码 + UI 注入
@@ -94,7 +94,7 @@ node doctor.mjs --client "C:\path\to\YGOPro.exe" --strict-build   # 发布自检
 
 | 路径 | 类别 | 作用 |
 |---|---|---|
-| `mcp-server.mjs` | runtime | MCP stdio server，20 个工具 → HTTP |
+| `mcp-server.mjs` | runtime | MCP stdio server，22 个工具 → HTTP |
 | `policy-semantic.mjs` | runtime | 参考策略（语义决策循环；可当 LLM 的替身） |
 | `supervisor.mjs` | runtime | 常驻监护：读 `/net` 判掉线；`--profile lan` 只记账，`--profile ranked` 重启客户端并重连+验证 |
 | `doctor.mjs` | ops | 自检（本文件） |
@@ -129,6 +129,7 @@ node doctor.mjs --client "C:\path\to\YGOPro.exe" --strict-build   # 发布自检
 
 ### 更新记录（近期）
 
+- **2026-12-01** bridge **策略库（prompt filter）**（分支 `feat/strategy-filter`）：`strategies/` 下可插拔策略 + 配置（`mode: off|shadow|active`，**默认 `shadow`**：只记录不改变行为）+ 每次判定写 `logs/filter/decisions-YYYYMMDD.jsonl`；MCP 新增 **`control_next`**（本地循环，策略判定后自动放弃无聊窗口；`shadow` 下仍全弹）与 **`control_filter_stats`**（模式/计数/每策略命中/日志路径），工具数 **20 → 22**。内置 `handtrap-reactive`（默认开）与 `dedupe-same-code`（默认关）。详见 [`docs/STRATEGIES.md`](docs/STRATEGIES.md) 与 `MCP-INTERFACE.md` §5.12。
 - **2026-11-27** 客户端 `17:22:16 / 6,338,048 B`：**position 掩码 + `ignore` keep-own 定稿版**——`MSG_SELECT_POSITION` 捕获合法掩码 → `/prompt.selectablePositions` / `selectablePositionsHex`；`/actions.position` **按掩码动态生成**（表攻/里攻/表守/里守），旧版写死 `defense=0x02`（=里侧攻击，非法响应 `seq` 连发）已修；编码校验掩码，单 bit 自动应答。**当前构建 `/actions` 项只有 `id/kind/label`（无 `index` 字段）**——按 `label` 选、`act_id` 自动发正确 POS 值（日志 `i=1/2/4/8`）；`index` 字段自**下个 build（>17:22:16）**起提供。`ignore` 不再吞**我方**诱发：`activatable_cards` 有我方候选时保留窗口（`YGO_CHAIN_IGNORE_KEEP_OWN` 默认 1，0=旧行为；日志 `ownCand=.. ignoreDecline=.. keepOwn=..`）。验证 `position-mask-ignore-validation.md`：mask 0x5 选 defense 发 `i=4` 推进/无 RETRY、mask 0x9 里守 `i=8`、ignore 下我方诱发正常弹出、env=0 对照旧行为、四态回归 PASS。
 - **2026-11-27** 客户端 `17:09:18 / 6,336,000 B`（历史）：**side_ok label 三态 + `changed` 版**——`/actions`（`sidePending`）`side_ok` label 三态（no changes / confirm side deck (changed) / counts mismatch），顶格 `changed:true|false`；`counts` 相等 ≠ 没换牌。现已被 `17:22:16` 版取代。
 - **2026-11-27** 客户端 `15:03:45 / 6,335,488 B`（历史）：**SelfSeat 修复版（`lastChainEvent` 阵营反）**——`SelfSeat()` 在对局/换备期间以 `dInfo.isFirst` 为准（`isFirst==true ⟺ 服务端座位 0`）；修 MC 不发 `STOC_TYPE_CHANGE`、launcher `-d/-k` 使 `-c/-j` fallback 失效时 guest 被错判 seat 0；`SEAT resolved seat=.. isFirst=..` 可核对；验证 `lastchain-side-validation.md`（guest「我方发动 [黑洞]」/ host「对手发动 [黑洞]」）。现已被 `17:09:18` 版取代。
@@ -156,9 +157,10 @@ node doctor.mjs --client "C:\path\to\YGOPro.exe" --strict-build   # 发布自检
 
 | 文档 | 内容 |
 |---|---|
-| [**docs/PLAYBOOK-FULL.md**](docs/PLAYBOOK-FULL.md) | **全流程权威操作手册（给 AI/LLM，零歧义）**：系统架构、20 个工具逐个说明（参数/返回/适用/失败）、排队→进房→卡组→准备→开始→TP→决策→局末→换备→下一局→整场结束的每一步判定、状态字段字典、计时节奏、完整实战脚本 + 真实时间线、排错表、已知限制 |
+| [**docs/PLAYBOOK-FULL.md**](docs/PLAYBOOK-FULL.md) | **全流程权威操作手册（给 AI/LLM，零歧义）**：系统架构、22 个工具逐个说明（参数/返回/适用/失败）、排队→进房→卡组→准备→开始→TP→决策→局末→换备→下一局→整场结束的每一步判定、状态字段字典、计时节奏、完整实战脚本 + 真实时间线、排错表、已知限制 |
 | [docs/MATCH-PLAYBOOK.md](docs/MATCH-PLAYBOOK.md) | **精简版操作手册（给 AI）**：一页速查；详细版见 `PLAYBOOK-FULL.md` |
-| [`docs/MCP-INTERFACE.md`](docs/MCP-INTERFACE.md) | **接口规范（权威）**：20 个工具、所有 HTTP 端点、`/state`/`/prompt`/`/ui` 字段、`/actions` kind 全表、连锁语义、UI 注入设计、运行开关、排障 |
+| [`docs/STRATEGIES.md`](docs/STRATEGIES.md) | **prompt 策略库（权威）**：`control_next` 过滤、策略接口 + `ctx` 全字段、`config.json`、决策日志、自定义策略快速开始、安全守则 |
+| [`docs/MCP-INTERFACE.md`](docs/MCP-INTERFACE.md) | **接口规范（权威）**：22 个工具、所有 HTTP 端点、`/state`/`/prompt`/`/ui` 字段、`/actions` kind 全表、连锁语义、UI 注入设计、运行开关、排障 |
 | [`docs/RECONNECT-DESIGN.md`](docs/RECONNECT-DESIGN.md) | 掉线/重连设计：`/net` 状态机、supervisor 职责、journal（`resume-context-<port>.json`）、探活参数 |
 | [`docs/supervisor.md`](docs/supervisor.md) | supervisor 用法、状态机、JSONL 字段 |
 | [`docs/direct-actions.md`](docs/direct-actions.md) | 哪些动作走 UI、哪些走直连、对 LLM 的影响、改进路线 |

@@ -62,7 +62,7 @@ YGOPro 客户端（带控制层的构建，gframe/control*.cpp）
 
 ### 1.2 谁负责什么
 
-- `bridge/mcp-server.mjs`：MCP stdio 桥，20 个工具 → HTTP。
+- `bridge/mcp-server.mjs`：MCP stdio 桥，22 个工具 → HTTP。
 - `bridge/get-room.mjs`：登录态的 token → `authUser` → `POST /ygopro/match`（长轮询）→ 打印 `{address,port,password,name,id,stale}`。
 - `bridge/ranked-loop.ps1`：连续排位自动化（排队→进房→deck→ready→start→对局→换备→下一局→DUEL_END→重排）。
 - `bridge/policy-semantic.mjs`：参考策略（可当 LLM 的替身；LLM 自己操作时**不要同时跑**，会抢动作）。
@@ -96,6 +96,8 @@ YGOPro 客户端（带控制层的构建，gframe/control*.cpp）
 | 18 | `control_side_done` | — | `/actions`+`/act_id` | Bo3 换备：确认（等价 `side_ok`） |
 | 19 | `control_net` | — | `GET /net` | 掉线/卡死检查（每 15–30s；`stallMs`/`oppClockFresh` 判对方卡住） |
 | 20 | `control_leave` | — | `POST /leave` | 干净离桌回主菜单（卡住时**优先于 surrender**） |
+| 21 | `control_next` | `since`,`timeout_ms` | `/wait_prompt`+`/state`+`/act?i=-1` | **带策略过滤的主循环**：本地循环跳过"无聊窗口"，只在该问/超时/maxSkips 时返回（详见 `docs/STRATEGIES.md`、MCP-INTERFACE §5.12） |
+| 22 | `control_filter_stats` | — | bridge 本地 | 过滤统计：模式/计数/每策略命中/`configPath`/`logDir`/`loadErrors` |
 
 ### 2.1 逐个工具的返回/适用/失败
 
@@ -261,6 +263,13 @@ loop:
   control_act_id(id)
   lastSeq = a.seq                                             # 用 actions 的 seq（新鲜）
 ```
+
+**想要更少打扰 → 用 `control_next`（先 shadow）**（`feat/strategy-filter` 起）：
+
+- `control_next({since, timeout_ms})` 在 **bridge 本地循环**：等 prompt → 策略库判定"值不值得弹" → 不值得就自动 `decline` 继续等下一个；只在"该问"/超时/`maxSkipsPerCall` 时返回。
+- 返回 `{ok,awaiting,prompt,actions,decision,filtered,filteredCount,elapsedMs}`；`decision.ask=true` 时照常 `control_act_id` 动作。
+- **默认 `shadow`**（`bridge/strategies/config.json` 的 `mode`）：只写日志、**仍然全部弹**——先用它观察"如果过滤会挡掉哪些窗口"，确认安全再切 `active`。
+- 手动/调试仍用 `control_wait_prompt` + `control_actions`（不经过策略库）；看过滤统计用 `control_filter_stats`，细节见 [`STRATEGIES.md`](STRATEGIES.md)。
 
 **`control_wait_prompt` 语义（BUG-2，`14:53:57` 已修）**：
 - **现版本语义**：阻塞到"新的且 `awaiting=true`"的 prompt（`seq>since && awaiting`）；超时返回当前最新快照。
@@ -767,6 +776,7 @@ YGO_CONTROL_PORT=7789 YGO_TP=2 YGO_SIDE_AUTO=1 .\YGOPro.exe -h 127.0.0.1 -p 7911
 
 | 症状 | 可能原因 | 检查（命令/字段/日志） | 处理 |
 |---|---|---|---|
+| **想看过滤详情/为什么某窗口被挡** | 策略库 `shadow`/`active` 判定 | `control_filter_stats`（模式/计数/`loadErrors`）+ `bridge/logs/filter/decisions-*.jsonl` | 看 `decision.ask/reason/results[]`；调 `strategies/config.json`；不确定改回 `mode:"shadow"`（见 `STRATEGIES.md`） |
 | `control_wait_prompt` 一直超时 | 还没开局/对手回合 | `/state.turn`,`/state.awaiting`,`/lobby.bothReady` | 等到 `awaiting=true`；别硬发动作 |
 | `wait_prompt` 立即返回、`seq` 不变 | 唤醒条件含 `!awaiting` | `/state.pipeline.awaiting` | 过滤 `awaiting && seq>lastSeq` |
 | 动作后无进展、`retryStreak` 涨 | 非法/重复响应 | `/state.retryCount`,`retryStreak`,`curMsg` | 停手 → 重新 `/actions`，只按真实 kind 选 |

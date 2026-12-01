@@ -54,7 +54,7 @@
         └───────────┬────────────┘
                     │ MCP (stdio, JSON-RPC)
         ┌───────────▼────────────┐
-        │ bridge/mcp-server.mjs  │   薄桥：20 个工具 → HTTP
+        │ bridge/mcp-server.mjs  │   薄桥：22 个工具 → HTTP
         └───────────┬────────────┘
                     │ HTTP 127.0.0.1:7788（房主）/ 7789（客人）
         ┌───────────▼───────────────────────────────────────┐
@@ -103,9 +103,9 @@
 
 ---
 
-## 2. MCP 工具清单（`bridge/mcp-server.mjs` 的 20 个工具）
+## 2. MCP 工具清单（`bridge/mcp-server.mjs` 的 22 个工具）
 
-> 全部无参数或只有简单参数；返回体就是对应 HTTP 端点的 JSON（原文透传，见 §4）。**例外**：`control_match` 返回派生的 `{match, summary}`（见 §5.6）。
+> 全部无参数或只有简单参数；返回体就是对应 HTTP 端点的 JSON（原文透传，见 §4）。**例外**：`control_match` 返回派生的 `{match, summary}`（见 §5.6）；`control_next` / `control_filter_stats` 是 **bridge 侧派生**（策略库，见 §5.12，不经过客户端 HTTP 原文透传）。
 
 | # | 工具 | 用途 | 参数 | HTTP |
 |---|---|---|---|---|
@@ -129,6 +129,8 @@
 | 18 | `control_prompt` | **当前 prompt 快照（不阻塞）**：seq/awaiting/curMsg/tpPending/sidePending/候选计数 | — | `GET /prompt` |
 | 19 | `control_net` | **掉线/存活检查（轮询用，详见 §5.7）**：connected/joined/inDuel/alive/state/closeReason/lastStocName/sinceLastStoc/probe/lastNetMsg + `stallMs/oppTimeLeft/oppClockFresh` | — | `GET /net` |
 | 20 | `control_leave` | **干净离桌回主菜单**（卡住时优先于 surrender，详见 §5.8） | — | `POST /leave` |
+| 21 | `control_next` | **带策略过滤的主循环**（详见 §5.12）：本地循环 `wait_prompt → 策略库 decide → 可过滤则以 i=-1 放弃`，只在"该问"/超时/maxSkips 时返回 | `since`(number，上次 seq)、`timeout_ms`(默认 30000) | `GET /wait_prompt` + `GET /state` + `POST /act?seq&i=-1` |
+| 22 | `control_filter_stats` | **过滤统计**（详见 §5.12）：模式/总判定数/surfaced/filtered/shadowFiltered/每策略 true·false·error·timeout + `configPath`/`logDir`/`loadErrors` | — | bridge 本地（读 `strategies/` + 内存统计） |
 
 **MCP 连接示例（JSON-RPC over stdio）**
 
@@ -729,6 +731,57 @@ LLM 想回答"**我赢了吗/为什么赢/大比分多少/比赛结束没**"时�
 
 ---
 
+## 5.12 策略库（prompt filter：`control_next` / `control_filter_stats`）
+
+把"这个 prompt 值不值得弹给 LLM"下沉到 **bridge 侧策略库**（`bridge/strategies/`，纯 JS，不改客户端）。
+详见 **[`STRATEGIES.md`](STRATEGIES.md)**（策略接口、`ctx` 全字段、配置、日志、安全守则、自定义策略）。
+
+**三种模式**（`strategies/config.json` 的 `mode`）：
+
+| 模式 | 行为 |
+|---|---|
+| `off` | 完全不过滤、不记录；`control_next` 等价于 `wait_prompt` + `actions` |
+| **`shadow`（默认）** | **只记录**"如果过滤会怎样"（日志 `wouldFilter`），**仍然全部弹**——安全观察期 |
+| `active` | 策略 `ask:false` 的窗口**真的自动放弃**（`POST /act?seq&i=-1`）并继续等下一个窗口 |
+
+**`control_next` 与 `control_wait_prompt` 的关系**：
+
+| 场景 | 用哪个 |
+|---|---|
+| 想减少打扰、让 bridge 自动挡掉无聊窗口 | `control_next({since, timeout_ms})` |
+| 需要完整手动控制 / 调试单个窗口 | `control_wait_prompt` + `control_actions`（**不经过策略库**） |
+| 判进度 / 看当前 prompt | 仍用 `control_state` / `control_actions`（新鲜） |
+
+`control_next` 返回：
+```json
+{"ok":true,"awaiting":true,
+ "prompt":{...},"actions":{...},
+ "decision":{"ask":true,"reason":"handtrap-reactive: opponent monster effect: 黑羽-琉风之翼",
+             "mode":"shadow","type":"chain","windowType":"chain_to",
+             "results":[{"id":"handtrap-reactive","result":true,"reason":"...","ms":0}],
+             "elapsedMs":0.4,"wouldFilter":false},
+ "filtered":[{"seq":41,"curMsg":16,"reason":"...","strategies":[...]}],
+ "filteredCount":1,"elapsedMs":812}
+```
+- `awaiting:true` → 该动作了（用 `actions` 选 id，`control_act_id`）；
+- `filtered[]` = 本次调用里被过滤/跳过的窗口（shadow 下是"本来会跳过"的，`wouldFilter:true`）；
+- 超时：`{ok:false, awaiting:false, error:"control_next timeout", filtered, filteredCount, elapsedMs}`；
+- 跳过太多：`{ok:true, awaiting:false, error:"maxSkipsPerCall reached", ...}`（`maxSkipsPerCall` 默认 40）。
+
+**配置 / 日志路径**（`control_filter_stats` 会返回）：
+- 配置：`bridge/strategies/config.json`
+- 日志：`bridge/logs/filter/decisions-YYYYMMDD.jsonl`（每行：`ts/mode/prompt 摘要/decision{ask,reason,type,windowType,results[]}/action/elapsedMs`）
+
+**`control_filter_stats` 返回**：`mode`、`decisions`、`surfaced`、`filtered`、`shadowFiltered`、`byStrategy{id:{true,false,error,timeout,ignore}}`、
+`filterablePromptTypes`、`autoAnswer`、`maxSkipsPerCall`、`strategies[{id,name,enabled,promptTypes}]`、`configPath`、`logDir`、`loadErrors`。
+
+**要点**：
+- 引擎硬保护：`chainForced`（强制连锁）、非 `filterablePromptTypes`（默认只有 `chain`）、无策略认领的窗口 → **一律弹**（fail-safe）；策略异常/超时也弹。
+- 策略接口（`meta` + `evaluate(ctx) → boolean|{ask,reason}|Promise`）、`ctx` 字段、fixtures 回归、怎么自己写策略 → 全部在 [`STRATEGIES.md`](STRATEGIES.md)。
+- 切 `active` 前务必先跑 `shadow` 看日志；线上不对 → `mode:"off"` 重启 MCP server 立刻回退。
+
+---
+
 ## 6. 连锁设计（重点）
 
 > 本节整合附录 [`MCP-INTERFACE-poc.md`](MCP-INTERFACE-poc.md) 的 B 节；细节以该附录为准。
@@ -1005,7 +1058,14 @@ UI close empty frame name=wMessage|wACMessage|wQuery
 | `ACT_RETRIES` | `1` | `/act_id` 失败重试次数 |
 | `TRAP_GOAL` | 1 | 优先目标陷阱（`53582587/84749824/59839761`）的 SET/ACTIVATE/CHAIN |
 
-### 8.3 一键跑局（`bridge/lan-run.ps1`）
+### 8.3 prompt 策略库（`bridge/strategies/`；与 `YGO_*` 环境变量无关）
+
+纯 bridge 侧配置，**不是环境变量**：`bridge/strategies/config.json`（`mode: off|shadow|active`、`filterablePromptTypes`、
+`strategyTimeoutMs`、`maxSkipsPerCall`、`logDecisions`、`strategies.<id>.enabled/config`）。
+**默认 `shadow`**（只记录、不改变行为）；详见 [`STRATEGIES.md`](STRATEGIES.md) 与 §5.12。
+
+### 8.4 一键跑局（`bridge/lan-run.ps1`）
+
 
 ```powershell
 # 默认（UI 模式，exe 默认 uiActions=1）
