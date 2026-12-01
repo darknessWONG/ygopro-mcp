@@ -48,7 +48,7 @@ Copy-Item strategies/_template.js strategies/user/my-strategy.js
 # 2) 改 meta.id（唯一）与 evaluate()
 # 3) 离线验证：拿一个 fixture（或自己在 shadow 日志里抄一个 prompt）
 node strategies/test.mjs --fixture fixtures/prompts/veiler-vs-opponent-monster.json --verbose
-node strategies/test.mjs --dir fixtures/prompts        # 全部跑一遍
+node strategies/test.mjs --dir fixtures/prompts        # 全部跑一遍（含 select_trigger 样本：curMsg16 + chainSpecount127）
 
 # 4) 先在 shadow 下观察（config.json: "mode": "shadow"）
 #    打几局，看 logs/filter/decisions-*.jsonl 里你的策略是否按预期投票
@@ -91,6 +91,7 @@ export function evaluate(ctx) {
    - `mode==='off'` → 直接 `ask:true`（不记录、不过滤）；
    - prompt 类型不在 `filterablePromptTypes`（默认只有 `chain`）→ `ask:true`；
    - `prompt.chainForced`（强制连锁）→ `ask:true`；
+   - **`prompt.canDecline===false`（不能拒绝的窗口）→ `ask:true`，reason=`prompt cannot be declined`**；
    - 没有策略认领该窗口（`promptTypes` 都不匹配）且 `defaultAskWhenUncovered` → `ask:true`；
    - 否则跑所有"认领"该类型的启用策略（每个独立超时；异常/超时按 `failSafeOnStrategyError` 默认 → `ask:true`），**OR 语义**；
 3. `active` 且 `ask:false` → `POST /act?seq=<seq>&i=-1`（= 拒绝/放弃）→ 记日志 → 继续循环；
@@ -150,10 +151,10 @@ export function evaluate(ctx) { /* return boolean | {ask, reason} | Promise */ }
 | `seq` | number | prompt 序号（判定针对的那一窗） |
 | `curMsg` / `curMsgName` | number/string | 内核消息 id/名（`16`=SELECT_CHAIN 等） |
 | `type` | string | 引擎分类：`chain`/`effectyn`/`yesno`/`option`/`card`/`place`/`position`/`side`/`tp`/… |
-| `windowType` | string | `chain_to`（连锁对方效果）/`select_trigger`（选发诱发）/`priority`（自由时点）；新客户端直接给，旧客户端按 `chainSpecount`/`chainDepth` 推断 |
+| `windowType` | string | **仅当 `curMsg===MSG_SELECT_CHAIN(16)` 时有意义**：`select_trigger`（`chainSpecount===0x7f`）/`chain_to`（`chainDepth>0`）/`priority`；**其它 prompt 一律 `"n/a"`**（客户端直接给；旧客户端缺失时引擎按 `chainSpecount`/`chainDepth` 推断，非链窗口推断结果不可靠 → 策略应只把它当 `curMsg===16` 时的额外信号） |
 | `awaiting` | bool | 是否等你回答 |
 | `forced` | bool | `prompt.chainForced`：强制连锁（引擎硬保护，永不自动放弃） |
-| `canDecline` | bool | 能否不连锁（`false` 时拒绝无意义） |
+| `canDecline` | bool | 能否不连锁（`false` 时引擎硬保护：**永不自动 decline**，`ask=true` reason=`prompt cannot be declined`） |
 | `hint` | string | 客户端提示文本（可能空） |
 | `chainSpecount` | number | spec/常用触发计数；`0x7f`(127) = select_trigger 窗口 |
 | `chainDepth` | number | 当前连锁层数 |
@@ -310,8 +311,8 @@ Get-Content $f | ForEach-Object { $e = $_ | ConvertFrom-Json
 ## 8. 安全守则
 
 1. **永远先 shadow**：`mode:"shadow"` 下不可能改变对局，只写日志；跑几局+复看日志再切 `active`。
-2. **别指望过滤 forced / 非 filterable 窗口**：引擎已硬保护（`chainForced`、`filterablePromptTypes`、未认领窗口），
-   策略在这些窗口上写什么都不生效——也不需要写。
+2. **别指望过滤 forced / 非 filterable / 不可拒绝的窗口**：引擎已硬保护（`chainForced`、`filterablePromptTypes`、
+   `canDecline===false`、未认领窗口），策略在这些窗口上写什么都不生效——也不需要写。
 3. **比"误杀"更保守**：漏掉一个"抽到时特召"的成本 >> 多弹十次；不确定就 `true`。
 4. **只用 fixtures 回归**：改完 `node strategies/test.mjs --dir fixtures/prompts`，全部策略的结果要符合预期；
    新发现的典型窗口用 shadow 日志抄成 fixture 存进 `fixtures/prompts/`。
@@ -325,7 +326,7 @@ Get-Content $f | ForEach-Object { $e = $_ | ConvertFrom-Json
 
 | 字段 | 来源 | 旧客户端缺失时 |
 |---|---|---|
-| `prompt.windowType` | `feat/strategy-fields` build 直接提供 | 引擎按 `chainSpecount===0x7f` / `chainDepth>0` 推断 |
+| `prompt.windowType` | `feat/strategy-fields` build 直接提供；**仅 `curMsg===16` 有意义**（其它 prompt 为 `"n/a"`） | 旧客户端缺失时引擎按 `chainSpecount===0x7f` / `chainDepth>0` 推断，**非链窗口可能误标** → 策略只在 `curMsg===16` 时使用它 |
 | `prompt.recentEvents` | 同上（也可能在 `/state.recentEvents`） | `ctx.recentEvents=[]` → 依赖它的策略应返回 `true`（保守弹） |
 | `prompt.chainSpecount` | 同上 | -1 → `windowType` 推断退化，策略应保守 |
 | `candidates[].name` / `ctrl` / `isMine` | `10:26:12+` 已修（seat 语义）；`name` 已回填 | 更老 build 可能缺 `name` → 用 `code` 匹配卡号 |

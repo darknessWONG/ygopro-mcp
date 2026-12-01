@@ -346,6 +346,7 @@ guest 应为 `seat=1 isFirst=0`、host `seat=0 isFirst=1`（`selftype` 依赖服
 | `selectMin` / `selectMax` / `selectCancelable` / `selectableCount` | 选卡 min/max、可否取消、可选张数 |
 | `selectableCards[]` | 候选卡 `{i,code,atk,def,lv,position,loc,seq,seqNo,resp,ctrl,isMine,...}`（`15:18:21` 起含 `position`；`14:53:57` 起含 `resp`，`ctrl/isMine` 已修正）。**`i` 是列表下标（只给 `control_actions` 的 id 用）；响应字节用 `resp`（= `seqNo`，select_seq）：`hex="01"+resp hex`**（如 `resp=9` → `hex="0109"`）。首选 `control_actions` 的 `kind:"select_card"` id，不要手拼 hex |
 | `isAttackTarget` | **`15:18:21` 起**：`MSG_SELECT_CARD && selectMax==1 && 战斗阶段` 时 `true`——这是"攻击目标窗"，必须用 `select_card` 按 `atk/def` 选，不要 `select_auto`/`id=0` |
+| `windowType` | **仅当 `curMsg===MSG_SELECT_CHAIN(16)` 时有意义**：`select_trigger`（`chainSpecount===0x7f`）/`chain_to`（`chainDepth>0`）/`priority`；**其它 prompt 一律 `"n/a"`**（`feat/strategy-fields` build 起；旧客户端缺失时 bridge 策略引擎按 `chainSpecount`/`chainDepth` 推断，非链窗口不可靠）。给策略库用，详见 [`STRATEGIES.md`](STRATEGIES.md) |
 | `awaitingSinceMs` | **仅 `awaiting=true` 时出现**：等待已持续毫秒；>45s 客户端打 `PROMPT idle warning`，默认 60s 自动兜底（`YGO_PROMPT_AUTO_DEFAULT_MS`，见 §8.1） |
 | `announceNumberValues` | **仅 `MSG_ANNOUNCE_NUMBER(143)` 时出现**：可用数值列表（int32）；`/actions` 为每个值给一条 `kind:"announce_number"`，选中后响应 = **数值本身**（不是下标） |
 | `canBp` / `canEp` | 可否进战阶 / 可否结束阶段 |
