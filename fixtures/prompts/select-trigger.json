@@ -1,0 +1,14 @@
+{
+  "prompt": {
+    "seq": 21, "curMsg": 16, "awaiting": true, "chainDepth": 0, "chainForced": false,
+    "chainSpecount": 127, "windowType": "select_trigger",
+    "chainStack": [],
+    "activatableCards": [
+      {"code": 14558127, "name": "灰流丽", "ctrl": 0, "isMine": true, "loc": 2, "seq": 0, "descText": "", "forced": false},
+      {"code": 12998875, "name": "效果遮蒙者", "ctrl": 0, "isMine": true, "loc": 2, "seq": 1, "descText": "", "forced": false}
+    ],
+    "recentEvents": [{"id": 70, "name": "某效果", "code": 91351370, "ctrl": 1, "isMine": false, "loc": 8, "seq": 0}],
+    "hint": ""
+  },
+  "state": {"turn": 4, "phase": 4, "phaseName": "MAIN1", "turnPlayerLocal": 0, "lp": [8000, 8000], "counts": {"hand": [4, 4], "grave": [2, 2], "deck": [32, 32]}, "monsters": [[], []], "spells": [[], []], "mySeat": 0, "started": true}
+}
