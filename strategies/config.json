@@ -1,0 +1,23 @@
+{
+  "mode": "shadow",
+  "autoAnswer": "decline",
+  "filterablePromptTypes": ["chain"],
+  "defaultAskWhenUncovered": true,
+  "failSafeOnStrategyError": true,
+  "strategyTimeoutMs": 50,
+  "maxSkipsPerCall": 40,
+  "logDecisions": true,
+  "strategies": {
+    "handtrap-reactive": {
+      "enabled": true,
+      "config": {
+        "only": ["效果遮蒙者", "无限泡影", "灰流丽", "增殖的G"],
+        "interesting": ["opponent_monster_effect", "new_monster", "phase_change"]
+      }
+    },
+    "dedupe-same-code": {
+      "enabled": false,
+      "config": { "maxPerTurn": 1 }
+    }
+  }
+}

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // bridge/mcp-server.mjs - MCP (stdio) server exposing the instrumented client's control API.
 //
-// Tools (20):
+// Tools (22):
 //   control_state        -> GET  /state  (whole match result is passed through as `match`; see control_match)
 //   control_match        -> GET  /state  -> {match, summary}   (one-line human-readable Bo3 result)
 //   control_prompt       -> GET  /prompt (current prompt snapshot, non-blocking)
@@ -27,6 +27,7 @@
 // Wire it into an MCP host with command "node", args ["bridge/mcp-server.mjs"].
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { decide, loadConfig, loadStrategies, getStats, logDecision, summarizePrompt } from './strategies/engine.mjs';
 
 const BASE = process.env.CONTROL_URL || 'http://127.0.0.1:7788';
 const PROTOCOL = '2024-11-05';
@@ -366,7 +367,111 @@ const TOOLS = [
       'opponent) do NOT treat it as a failure - just wait (use /net to detect a dead link).',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
+  {
+    name: 'control_next',
+    description:
+      'ONE call = one decision that actually needs the LLM. Loops LOCALLY (no LLM round-trips) over "do you want to chain?" style windows: ' +
+      'gets the prompt, asks the strategy library in bridge/strategies whether it is worth surfacing, and when it is not, auto-answers (decline) ' +
+      'and waits for the next window. Returns when a strategy says "surface", the timeout expires, or maxSkipsPerCall is hit. ' +
+      'Response: {ok, awaiting, prompt, actions, decision:{ask,reason,mode,type,windowType,results[]}, filtered:[{seq,reason,strategies}], filteredCount, elapsedMs}. ' +
+      'Modes come from strategies/config.json ({mode:"off"|"shadow"|"active"}): shadow LOGS what would be filtered but still returns every prompt (safe default), ' +
+      'active actually declines the boring ones. Every decision (situation + per-strategy result + action) is appended to bridge/logs/filter/decisions-YYYYMMDD.jsonl. ' +
+      'Use this in the play loop instead of control_wait_prompt when you want fewer prompts; fall back to control_wait_prompt/control_actions for full manual control.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        since: { type: 'number', description: 'last prompt seq you already handled (0 = first call)' },
+        timeout_ms: { type: 'number', description: 'max wait for a decision, default 30000' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'control_filter_stats',
+    description:
+      'Strategy-library statistics since the bridge started: total decisions, surfaced vs filtered counts, shadow would-have-filtered count, ' +
+      'and per-strategy true/false/error/timeout counters. Also returns configPath and logDir. ' +
+      'Use it to see whether the filter is active, which strategy fires most, and where the decision log is.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
 ];
+
+// ---------------------------------------------------------------- strategy decision loop
+// Per-strategy persistent memory for stateful strategies (dedupe etc.).
+const strategyMemory = {};
+
+async function controlNext(args) {
+  const cfg = loadConfig();
+  const timeoutMs = Math.max(1000, Number(args?.timeout_ms ?? 30000));
+  const maxSkips = Math.max(1, Number(cfg.maxSkipsPerCall) || 40);
+  const start = Date.now();
+  const filtered = [];
+  let since = Number(args?.since ?? 0) || 0;
+
+  for (let i = 0; i < maxSkips; ++i) {
+    const remain = timeoutMs - (Date.now() - start);
+    if (remain <= 0) return { ok: false, awaiting: false, error: 'control_next timeout', filtered, filteredCount: filtered.length, elapsedMs: Date.now() - start };
+    const waitMs = Math.min(3000, remain);
+    let prompt;
+    try {
+      prompt = await http(`/wait_prompt?since=${encodeURIComponent(since)}&timeout_ms=${encodeURIComponent(waitMs)}`);
+    } catch (e) {
+      return { ok: false, awaiting: false, error: 'control layer unreachable: ' + String(e?.message || e), filtered, filteredCount: filtered.length, elapsedMs: Date.now() - start };
+    }
+    if (!prompt || prompt.awaiting !== true) { since = Number(prompt?.seq ?? since) || since; continue; }
+
+    let state = {};
+    try { state = await http('/state'); } catch { /* counts are optional for many rules */ }
+
+    const decision = await decide({ prompt, state, memory: strategyMemory, config: cfg });
+    const entry = {
+      ts: new Date().toISOString(),
+      mode: cfg.mode,
+      prompt: summarizePrompt(prompt, state),
+      decision,
+      action: null,
+    };
+
+    if (cfg.mode === 'active' && decision.ask === false) {
+      const t0 = Date.now();
+      let result = null;
+      try { result = await http('/act?' + qs({ seq: prompt.seq, i: -1 }), 'POST'); }
+      catch (e) { result = { ok: false, error: String(e?.message || e) }; }
+      entry.action = 'decline';
+      entry.result = result;
+      entry.elapsedMs = Date.now() - t0;
+      logDecision(entry);
+      filtered.push({ seq: prompt.seq, curMsg: prompt.curMsg, reason: decision.reason, strategies: decision.results });
+      since = Number(prompt.seq) || since;
+      continue;
+    }
+
+    let actions = null;
+    try { actions = await http('/actions'); } catch { /* fall back to prompt only */ }
+    entry.action = cfg.mode === 'shadow' ? 'shadow-surface' : 'surface';
+    logDecision(entry);
+    return {
+      ok: true,
+      awaiting: true,
+      prompt,
+      actions,
+      decision: {
+        ask: decision.ask,
+        reason: decision.reason,
+        mode: decision.mode,
+        type: decision.type,
+        windowType: decision.windowType,
+        results: decision.results,
+        elapsedMs: decision.elapsedMs,
+        wouldFilter: (cfg.mode === 'shadow' || cfg.mode === 'off') && decision.ask === false,
+      },
+      filtered,
+      filteredCount: filtered.length,
+      elapsedMs: Date.now() - start,
+    };
+  }
+  return { ok: true, awaiting: false, error: 'maxSkipsPerCall reached', filtered, filteredCount: filtered.length, elapsedMs: Date.now() - start };
+}
 
 async function callTool(name, args) {
   switch (name) {
@@ -434,6 +539,25 @@ async function callTool(name, args) {
       }
       const r = await http('/act_id?id=' + encodeURIComponent(side.id));
       return { ok: !!(r && r.ok !== false), id: side.id, action: side, result: r };
+    }
+    case 'control_next': return controlNext(args);
+    case 'control_filter_stats': {
+      const cfg = loadConfig();
+      const { list, errors } = await loadStrategies();
+      return {
+        ...getStats(),
+        mode: cfg.mode,
+        filterablePromptTypes: cfg.filterablePromptTypes,
+        autoAnswer: cfg.autoAnswer,
+        maxSkipsPerCall: cfg.maxSkipsPerCall,
+        strategies: list.map((s) => ({
+          id: s.id,
+          name: s.name,
+          enabled: (cfg.strategies?.[s.id]?.enabled ?? s.defaultEnabled) !== false,
+          promptTypes: s.promptTypes,
+        })),
+        loadErrors: errors,
+      };
     }
     default:
       throw new Error('unknown tool: ' + name);

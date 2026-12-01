@@ -1,0 +1,12 @@
+﻿{
+  "prompt": {
+    "seq": 14, "curMsg": 16, "awaiting": true, "chainDepth": 0, "chainForced": false,
+    "chainStack": [],
+    "activatableCards": [
+      {"code":14558127,"name":"灰流丽","ctrl":0,"isMine":true,"loc":2,"seq":0,"descText":"","forced":false},
+      {"code":24224830,"name":"墓穴的指名者","ctrl":0,"isMine":true,"loc":2,"seq":1,"descText":"","forced":false}
+    ],
+    "recentEvents": [], "hint": ""
+  },
+  "state": {"turn": 2, "phase": 4, "phaseName":"MAIN1", "turnPlayerLocal":0, "lp":[8000,8000], "counts":{"hand":[5,5],"grave":[0,0],"deck":[35,35]}, "monsters":[[],[]], "spells":[[],[]], "mySeat":0, "started":true}
+}

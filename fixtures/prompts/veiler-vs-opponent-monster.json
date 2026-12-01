@@ -1,0 +1,14 @@
+﻿{
+  "prompt": {
+    "seq": 13, "curMsg": 16, "awaiting": true, "chainDepth": 1, "chainForced": false,
+    "chainStack": [
+      {"link":1,"code":73652465,"name":"黑羽-琉风之翼","descText":"怪兽效果","ctrl":1,"loc":4,"desc":0,"isMine":false,"forced":false,"summary":"对手[黑羽-琉风之翼]（怪兽效果）"}
+    ],
+    "activatableCards": [
+      {"code":12998875,"name":"效果遮蒙者","ctrl":0,"isMine":true,"loc":2,"seq":0,"descText":"无效","forced":false}
+    ],
+    "recentEvents": [],
+    "hint": ""
+  },
+  "state": {"turn": 3, "phase": 4, "phaseName":"MAIN1", "turnPlayerLocal":1, "lp":[8000,8000], "counts":{"hand":[3,5],"grave":[1,2],"deck":[33,34]}, "monsters":[[],[]], "spells":[[],[]], "mySeat":0, "started":true}
+}
