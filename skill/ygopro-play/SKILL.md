@@ -23,6 +23,7 @@ description: 用 MCP 控制层真实操作 YGOPro 客户端打牌（MC 线上排
 9. **座位坐标（11-26 10:26:12 版起）**：`ctrl`/`isMine` 全部是**服务端座位坐标**，恒有 **`isMine == (ctrl == mySeat)`**——判敌我只用 `isMine` 或 `ctrl==mySeat`，**不要用 `ctrl` 猜**。`hand[0]` 是**本地手牌**（本地视角）、`myPlayer` 恒 0 只是索引视角（`hand[1]`=对手）。`places[]` 的 `ctrl` 是服务端座位、`ctrlRaw` 是本地原值，响应仍用 `bit`。旧版（≤11-23 14:53:57）在 **guest（mySeat=1）** 时会把双方阵营整体写反（自己的卡标「对手」、`isMine:false`），升级即可。
    - **`mySeat` 怎么来的（11-27 15:03:45 版起）**：对局/换备期间取 **`dInfo.isFirst`**（`isFirst==true` ⟺ 服务端座位 0，guest 为 1）；大厅才用 `selftype`。原因：**MC 不保证发 `STOC_TYPE_CHANGE`**（guest 的 `selftype` 可能是 0），且 MC launcher 用 `-d/-k` 让 `-c/-j` fallback 失效 → **旧版 guest 的 `mySeat` 会错成 0**。读 `control_state().mySeat`；客户端日志有 `SEAT resolved seat=%d isFirst=%d selftype=%d launch=%d` 可核对。
    - 相关旧 bug（11-27 15:03:45 修复）：guest 自己发动的卡，`/state.lastChainEvent` 文本会写成「**对手**发动 [...]」（同一时刻 `chainStack[0].isMine` 却是 true，因为 isMine 在 `mySeat` 错时恰好仍对）；升级后 guest 看到「我方发动」、host 看到「对手发动」。
+   - **`recentEvents[].ctrl` 也是服务端座位**（12-01 起 `/prompt.recentEvents`）：判敌我只用 `isMine`（恒 `== (ctrl == mySeat)`）；`/prompt.mySeat` 可用于自证。
 10. **时点四态（11-27 11:04:58 版起）**：`chainMode` 取值与**官方语义**——
    - `0 all` = **全部时点**：任何时候都给窗口，不管有没有可用动作
    - `1 avail` = **全部可用时点**：只要有合法动作就询问
@@ -30,6 +31,77 @@ description: 用 MCP 控制层真实操作 YGOPro 客户端打牌（MC 线上排
    - `3 normal` = **常用时点（进对局默认）**：`avail` 基础上再过滤掉一些非常用的询问（只问 spec/select-trigger 类窗口）
 
    `YGO_CHAIN_MODE` 默认 `normal`；`/ui?chain=` 支持 4 值；real 字段（`chainMode`/三布尔）**≤1s 刷新**；读当前值用 `control_state().ui.chainMode`（与 `/state.chainMode` 一致）。实现脚注：`duelclient.cpp:1886` 的 auto-decline 门（all 永不；avail 仅 `count==0`；normal `count==0||specount==0`；ignore 无条件，forced 除外）。
+
+### ★ 调用预算的两个实测结论（2026-12-03，Raise Moon 实战）
+
+#### ① 把「取窗口 + 提交动作」合并成一次调用，能砍掉一半
+
+每个决策点的天然开销是 **2 次**：`/next`（拿 prompt+actions）→ `act_id`（提交）。
+如果这两步分两次工具调用（每次都要 10–20s 推理），成本翻倍。
+
+**做法**：在一个 pwsh 调用里同时完成两步，例如：
+```powershell
+# 一次 pwsh 调用：取窗口 → 立即提交动作（示例：提交 id=3）
+$r = Invoke-RestMethod "http://127.0.0.1:7790/next?since=$since&timeout=20000"
+$id = $r.actions.actions[3].id
+Invoke-RestMethod "http://127.0.0.1:7788/act_id?id=$id" | Out-Null
+$r.decision.ask
+```
+→ **每个窗口 2 次调用 → 1 次**。实测单把从 ~140 次降到 ~71 次（另一半收益来自 `/next` 合并 prompt+actions）。
+
+⚠️ 但要注意：**提交后要重新取 `since`**（用返回的 `prompt.seq`），否则会重复处理旧窗口。
+
+#### ② 对手长 combo 次数是天花板，驱动侧压不下去
+
+实测数据（对手一个回合打出长 combo）：
+| 阶段 | 调用数 |
+|---|---|
+| 我方 T1 展开 | ~20 |
+| **对手 T2 combo** | **~45** |
+| 单把合计 | ~71 |
+
+**对手每个动作之间都插一个 `curMsg=16` 窗口**，而 **`/ui?chain=ignore` 对 `curMsg 16` 无效**（已两次实证：切 `ignore` 后仍连续收到窗口）。
+→ **这是桥接侧 bug**，驱动侧无解。能做的只有：① 用「合并调用」把每个窗口压到 1 次；② 接受长 combo 对手会吃掉 20–45 次。
+
+#### ③ 策略库（prompt filter）对本卡组**结构性帮不上忙**
+
+实测 `decisions=39 / filtered=0`，`byStrategy` 24 次全是 `true`。原因是三层叠加：
+
+| 层 | 事实 |
+|---|---|
+| 1 | 我方自由时点效果主要出现在 **`idle`** 窗口（主阶段动作菜单），而 `filterablePromptTypes` **只含 `chain`** → `idle` 一律 "not filterable" |
+| 2 | `chain` 窗口里绝大多数是 **`chain_to`**（对手发动效果引发）→ 策略**故意**不过滤（安全设计） |
+| 3 | 剩余"我方优先权"窗口是 **手坑（`loc=2`）** 或 **`forced` 必发** → 也都不该过滤 |
+
+→ **结论：如果卡组的可选效果主要是"主阶段动作"而非"连锁响应"，别指望 prompt filter 降调用数。**
+先确认 `decisions` 日志里的 `type` 分布：**`idle` 占比高 = 策略库无解**，瓶颈在桥接。
+
+
+### ★ 开打前的 3 步预检（30 秒，跳过任何一个都可能白排一小时）
+
+```powershell
+# 1) 配对 API：必须连续 2 次 2xx（TCP 测试一律不信，见下条）
+curl.exe -s -o NUL -w "%{http_code}|%{time_total}s`n" --max-time 15 "https://sapi.moecube.com:444/"
+curl.exe -s -o NUL -w "%{http_code}|%{time_total}s`n" --max-time 15 "https://sapi.moecube.com:444/"
+
+# 2) 服务探活（别数进程！进程计数会被命令行文本污染）
+Invoke-RestMethod http://127.0.0.1:7790/health    # 策略库常驻代理（若用）
+Invoke-RestMethod http://127.0.0.1:7788/health    # 客户端控制层
+
+# 3) 本地网络对照（排除"是我们自己网断了"）
+curl.exe -s -o NUL -w "%{http_code}`n" --max-time 10 https://www.baidu.com
+```
+
+**判读**：
+| 现象 | 结论 | 动作 |
+|---|---|---|
+| `sapi:444` 两次都 2xx，`baidu=200` | 可用 | 开排 |
+| `sapi:444` 非 2xx，`baidu=200` | **MC 配对 API 挂了**（不是我们的问题） | **停排**，别空转；按"恢复判据"探测 |
+| `sapi:444` 与 `baidu` 都不通 | 本地网络问题 | 查本地网络 |
+| 队列"快速空转"（正常 600s/轮 → 每 5s 一轮 `status=-1`） | **sapi 已挂** 的典型症状 | 立刻停排 |
+
+**为什么强调"连续 2 次"**：单次成功可能只是抖动；在抖动期开排，等于用 DP 去赌（负 −15 / 胜 +8）。
+
 
 ## 1. 先确认可用（30 秒）
 
@@ -61,7 +133,7 @@ description: 用 MCP 控制层真实操作 YGOPro 客户端打牌（MC 线上排
 > - `changed:true` 就说明已经生效，**别再重复 `side_move`**（会把 40/15/15 换重）；`sideError:"counts must match"` 时先补回守恒再 `side_ok`；
 > - 旧版（≤15:03:45）label 写死 "no changes"（task-35/36 遗留），**看到 `no changes` 但 `changed:true` 就是旧版**，升级即可；新换备窗口 `changed` 会复位 false。
 | 10 | 下一局 | 等 `DUEL_START reset (match game N)` | `started` 重新 true、`match.game` 递增 | TP 再来（2s 自动） |
-| 11 | 整场结束 | 等 `state.match.over==true` | `control_match.summary` 给比分与原因 | 报用户，然后重排 |
+| 11 | 整场结束 | 等 `state.match.over==true` | `control_match.summary` 给比分与原因 | 报用户，然后重排；**新版（12-03 14:17:03+）DUEL_END/掉线会自动复位 `inDuel/started`，不用重启客户端**；重排前确认 `/state.deadGame==false` |
 
 ## 3. 对局决策循环（核心）
 
@@ -183,11 +255,15 @@ while not state.match.over:
 | **排队突然连续 `409`**（之前一直是正常长轮询，某刻起全是 409） | **① 先查并发**：起了两个 `queue-loop`，第二个把第一个顶成 409。**不是服务端故障、不是空池** | 查进程只留 1 个；多进程还会让房间 JSON 落在别人 stdout 里拿不到 |
 | **确认只有 1 个队列，`409` 仍然不停**（尤其刚离开过"对手没进来的空房"之后） | **② 服务端 `playingPlayerPool` 残留**：我们被记在那个"创建了但从未开始"的房间里，客户端重启**清不掉**服务端状态 | **组合拳（2026-11-26 实测有效）**：① 杀 queue-loop；② `POST /leave`；③ **静置 ≥120 秒**（只等 60 秒不够，实测 409 连续 443 秒不停）；④ 重启客户端；⑤ 重排 → 恢复正常长轮询 |
 | **进房后对手迟迟不来**（`playerCount<2`、`bothReady:false`） | 空房：配对成功但对手侧掉了 | **≥45 秒就 `control_leave` 重排**，别空等 60 秒以上（可用 `bridge\empty-room-guard.mjs`：45 秒守门，自动 leave 并以退出码 5 返回，调用方立刻重排）。**⚠️ 它的生命周期要足够长**：实测 804 秒就超时退出，而房间 20 分钟后才配上 → **没赶上，白挂**。要么把生命周期设到 **≥30 分钟**，要么**在房间 JSON 出现的那一刻才启动它** |
-| **`control_join` 报 `connect-timeout`（客户端日志 `NETMSG id=1400 "无法连接到主机。"`），但 DNS 解析成功（`join: resolved -> 0x…`）** | **游戏服务器不可达**（TCP 层连不上，服务端侧宕机/维护），**不是房间失效、不是 409、不是我们太慢**（autojoin t+0 就 join 也照样失败） | **立刻停排**（配对服务还会给房间 JSON，但指向的服务器连不上，排了也进不去，还容易再搞出 `playingPlayerPool` 残留）。恢复判断：`Test-NetConnection -ComputerName tiramisu.moenext.com -Port 8911 -InformationLevel Quiet` 返回 `True` 再重排；**别拿排队次数试探服务器** |
+| **`control_join` 报 `connect-timeout`（客户端日志 `NETMSG id=1400 "无法连接到主机。"`），但 DNS 解析成功（`join: resolved -> 0x…`）** | **游戏服务器不可达**（TCP 层连不上，服务端侧宕机/维护），**不是房间失效、不是 409、不是我们太慢**（autojoin t+0 就 join 也照样失败） | **立刻停排**（配对服务还会给房间 JSON，但指向的服务器连不上，排了也进不去，还容易再搞出 `playingPlayerPool` 残留）。恢复判断见下方「★ TCP 通 ≠ 服务活着」那条（**不能用 `Test-NetConnection` 判服务是否可用**）；**别拿排队次数试探服务器** |
+| **`queue-loop.mjs` 启动即退、报 `no valid token`**（exit 1） | **多半不是凭证过期，是启动阶段 `authUser` 单次网络抖动**。老版启动逻辑「每个 token 只试一次」，`status=-1`（超时/连接失败）被当成"没有有效 token"直接退出 —— 而轮询循环里遇到 401 反而有重试，唯独启动段没有 | **先验 token 有效期**（`bridge/check-token.mjs`），有效就重试、别急着换票；已加 **5 轮 × 4s 退避**的启动重试。判据：`authUser` 直测 3 次里成功 1 次 = 网络抖动；连续全失败且 token 过期 = 真的凭证问题 |
 | **排队 `/ygopro/match` 稳定 `400`**（body 空、`srv:nginx`、退避 5 分钟后单发仍 400） | **服务端侧拒斥**。已排除：凭证（`authUser` 200）、限流、burst、我们代码（Basic 头 base64 解码回原文一致） | **停排别空烧**，把首次出现时间/次数交给维护者。诊断脚本 `$ROOT\bridge\probe2.mjs` / `probe3.mjs` |
 | **`control_join` 连上 ~80ms 就 `STOC_ERROR_MSG code=0x00090000`（`errorCode:589824`）、`joined:false`** | **房间已失效/被回收**（MC 房间是一次性的，配对后几十秒内不进就死）。不是密码错、不是超时 | **立刻重排，别反复 join 同一个房**；根因多半是"配对→进房"之间有人/B 的往返延迟 → 见 §7.5 |
 | **`/state.errorMsg:1` + `errorCode:589824` 在整场健康对局里一直挂着**（`net.state:"healthy"`、prompt 正常） | `errorCode/errorMsg` **粘滞**（进房失败后不清），**不代表当前有错误** | 判当前是否出错看 `awaiting`/`prompt`/`net.state`，**别看 `errorCode`**；只有它**刚变化**时才有诊断意义 |
 | **`awaiting:false` 时 `control_actions` 仍返回上一轮的 `chainCandidates`** | 动作列表残留（如"XX可以连锁"），此时发动作无效 | **只在 `awaiting:true` 时发动作**；`awaiting:false` 一律等 |
+| **对局结束后 `/state.inDuel`/`started` 一直是 true（`match.over` 已是 true）** | 旧版（≤2026-12-01 12:22:28）`STOC_DUEL_END` 卡在 `actionSignal.Wait()`/`closeDoneSignal.Wait()`（control 模式弹窗被抑制、没人点）→ 后面的复位永远执行不到；**12-03 14:17:03 起自动复位** | 升级即可；旧版判死局用 **`/state.deadGame` 或 `/net.deadGame`**（= `结束标记 || (started && !joined)`），只能重启客户端 |
+| **对手掉线后 `control_leave` 返回 ok 但状态清不掉** | 同族：掉线路径也卡在 `closeDoneSignal.Wait()`；**新版 `/leave` 一进 handler 就先复位**（socket 已断也能清） | 升级；旧版 `deadGame==true` 就直接杀客户端重开，别反复 leave |
+| **`/net.gameMsgAgeMs` 持续增长、`seq` 不动（如 G2 开始后长时间无 game message，最终被判 DISCONNECT）** | BUG-7：换备/重开局的握手竞态（根因未定，12-03 起有观测）；新版日志会打 `GAME MSG STALL ageMs=..` + `DUEL_START waiting for MSG_START` | `inDuel && !awaiting && gameMsgAgeMs>10s` → **主动 `/leave` 重排/重启**（别等服务器判掉线）；把日志交给维护者 |
 | 卡 `STOC_SELECT_TP` | `prompt.tpPending` | 立刻 `control_act_id`（13s 内） |
 | 卡 `STOC_CHANGE_SIDE` | `state.side.pending` | 两侧 `control_side_done` |
 | `side_ok` 报 `counts must match` | 换备不守恒 | 换回等量再 done |
@@ -256,6 +332,114 @@ powershell -NoProfile -ExecutionPolicy Bypass -File bridge\ranked-loop.ps1 `
 |---|---|
 | 子 agent（干净上下文） | **排队 + autojoin + 打完整场 + 汇报**（一回合 ≤12–14 次调用） |
 | 主 agent | 不做任何客户端动作（出手慢会超时），只做转述/决策把关/改 skill |
+
+
+
+### ★ 查进程时的自我匹配陷阱（踩过 3 次，每次都被误导）
+
+**现象**：你写一条 PowerShell 检查进程，结果**每次都"命中"一个 PID 不同的进程**，看起来像"某进程被杀后自动重生"。
+
+**真因**：harness 执行 pwsh 时是 `node runner.js -- powershell -Command "<你写的整段脚本>"`。
+**你脚本的正文（含里面所有字符串字面量）会出现在那条 runner 的命令行里**，
+所以任何 `-like '*关键字*'` 过滤都会匹配到你自己这次调用的 runner —— PID 每次不同，于是像"重生"。
+
+**判定"这是不是我自己"的铁证**：同一个 PID **同时命中多个不相关的关键字**（例如既含 `wait-sapi` 又含 `nextd.mjs`）
+→ 它一定是你的脚本正文，不可能是真实进程。再看它的 parent 是不是 DSH（`@deepseek-ai/dsh/lib/bin.js`）。
+
+**正确查法**：
+
+```powershell
+# 按"脚本路径"精确匹配，不用裸关键字；并排除 runner
+Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+  Where-Object { $_.CommandLine -like "*\bridge\queue-loop.mjs*" -and $_.CommandLine -notlike "*runner.js*" } |
+  Measure-Object | Select-Object -ExpandProperty Count
+```
+
+**更稳的做法**：**优先用服务自身暴露的健康检查**判断"有没有在跑 / 有几个实例"——
+`nextd` 用 `GET :7790/health`、控制层用 `GET :7788/health`、MCP 工具直接调。
+**进程计数天然容易被命令行文本污染，端口/接口不会。**
+
+
+### ★ TCP 通 ≠ 服务活着（2026-12-02 实测，这条纠正了本文档之前的错误建议）
+
+`Test-NetConnection`（PowerShell）只做 **TCP SYN/ACK**。当服务端**接受 TCP 连接但 TLS/HTTP 完全不响应**时，
+它会**永远返回 `True`** —— 于是你以为"服务器好了"，其实配对 API 是死的。
+
+**实测对照（同一时刻）**：
+
+| 测法 | 结果 | 含义 |
+|---|---|---|
+| `Test-NetConnection sapi.moecube.com -Port 444` | **True** | **假阳性** |
+| `curl.exe -s -o NUL -w "%{http_code}" --max-time 20 https://sapi.moecube.com:444/` | **`000`（20s 超时）** | 真死了 |
+| 对照 `curl https://www.baidu.com` | `200`（0.06s） | 本地网络正常 |
+
+**正确判据（按代价从低到高）**：
+1. **打一次真请求**：`curl.exe -s -o NUL -w "%{http_code}" --max-time 20 https://sapi.moecube.com:444/`，**必须 `2xx`**
+2. 或跑 `authUser`（`bridge/check-token.mjs` 之外自己发也行），**必须 `HTTP 200`**
+3. **恢复判定要连续 2 次成功**，单次成功可能是抖动（网络不稳时尤其）
+
+**别用的判据**：`Test-NetConnection` / `ping` / 只看 `8911` —— 它们都可能在你完全排不上队时显示"正常"。
+**症状对照**：如果队列"快速空转"（正常 600s 一轮，变成每 5 秒一轮 `status=-1 client timeout`），基本就是 **sapi 挂了**。
+
+> 现成工具：`bridge/wait-sapi.mjs` —— 每 30s 打一次 `authUser`，**连续 2 次 HTTP 200** 才输出 `*** SAPI_OK ***`。
+
+### ★ `sapi` 会轮换到坏节点 —— 别因偶发超时就判"服务挂了"
+
+`2026-12-02 20:19 → 12-03 11:50` 我们曾连续判定"sapi 挂了 15 小时"，**结论是错的**。真相：
+
+| 现象 | 实情 |
+|---|---|
+| `sapi.moecube.com` 的 A 记录 | **在 `47.240.53.91` / `43.161.241.168` / `47.240.76.111` 之间轮换** |
+| 部分节点 | **TCP 能连、TLS 握手完不成** → curl/fetch 全超时 |
+| 另一部分节点 | **正常返回**：`401 {"message":"Authentication Error"}`（无凭证时） |
+| 换个 SNI 测（`servername=mycard.moe`） | 握手**立刻成功**（原 SNI 在坏节点上卡死） |
+| **实跑 `queue-loop`** | **`authUser` 拿到 200**，正常进入 600s 长轮询 |
+
+**正确判活顺序（从弱到强，以最后一条为准）**：
+1. `curl`/`fetch` 单次超时 → **只能说明"这次打到了坏节点"，不能说明服务挂了**
+2. **连测 5–10 次**，看是否出现过任何 HTTP 状态码（**401 也算活着**）
+3. **终极判据：直接跑 `node bridge/queue-loop.mjs`（`QUEUE_TOTAL_MS=45000`）**，
+   看日志里有没有 `account … 开始排队`（= `authUser` 成功）和 `第 1 轮长轮询`。
+   **这是唯一能证明"我们这条链路可用"的判据**，比任何 curl 都准。
+
+**症状对照**：
+- 服务真挂：队列**快速空转**（5 秒一轮 `status=-1`），`authUser` 连续失败
+- 只是池子空：队列**正常 600 秒一轮**，`status=-1 client timeout`（这是健康的）
+- **能区分这两者，就不会再误判。**
+
+
+### ★ 判掉线是"我们客户端的问题"还是"网络问题"（2026-12-01 实测区分）
+
+两种掉线**外部表现很像**（都是 `MSG_WIN reason=4(DISCONNECT)`），但根因和处置完全不同：
+
+| 特征 | 客户端消息投递 bug（如第二局收不到 game message） | 环境网络中断 |
+|---|---|---|
+| `STOC_DUEL_START` | 收到 | 收到（正常开局后） |
+| 游戏消息 `msgs` 计数 | **卡住不增加**，而 pump 正常递增 | 停止（因为 socket 断了） |
+| `/net.joined` / `alive` | **`true` / `true`**（socket 还在） | **`false` / `false`** |
+| 客户端日志 | `PIPE stall ... msgs=N` 长时间不变 | **`NET probe timeout fails=1→5`** → `NET disconnected reason=error` |
+| 处置 | 报 bug；短期内靠"开局 10s 内查 seq 是否前进"提前发现 → 立刻 leave 重排 | 重启客户端 + 等网络恢复；**连续出现就停排，别硬打**（MC 负 −15 DP，输一场≈两场胜） |
+
+**一句话判据：看 `/net.joined`。`joined=true` 却收不到消息 = 我们的问题；`joined=false` = 网络/服务端。**
+
+### ★ 调用预算：`control_next` 是结构性省调用（与策略无关也省）
+
+`control_next` **一次调用同时返回 `prompt + actions + decision + filtered[]`**。
+对比原来的「`wait_prompt` 拿 prompt → 再 `control_actions` 拿动作」**两次调用**：
+
+| 做法 | 每个决策点消耗 |
+|---|---|
+| `control_wait_prompt` + `control_actions` | **2 次**往返 |
+| **`control_next`** | **1 次**往返（还附带策略过滤） |
+
+→ 实测一个单回合的小局（8 个决策点）：`/next` 8 次 + `act_id` 7 次 ≈ **15 次**，旧做法同等局面约 22–23 次。
+**结论：能用 `control_next` 就用，即使策略库一条都没过滤，也白赚一半的 prompt 获取调用。**
+
+**注意**：`control_next` 跑在 **MCP server 进程内**，策略的 `ctx.memory` 也随之存在那个进程里。
+⚠️ **不要用"每次调用都新起一个 mcp-server"的 CLI 封装**（如自行 spawn 的 `next.mjs`）——
+那样 memory 每次清空，**有状态策略（按回合计数的那类）永远不会生效**，会得到 `filtered=0` 的假象。
+要复用必须：① 直接用 MCP 工具（同一长驻 server），或 ② 起一个**常驻**代理进程（只 spawn 一次）。
+
 
 ### 汇报要求（子 agent 交给主 agent）
 比分（`control_match` 原文）/ 每局原因 / 对手卡组 / **有没有超时** / **每回合调用次数** / 新 BUG（带字段或日志行）/ **自己的失误（如实，别美化）**
