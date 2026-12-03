@@ -13,7 +13,7 @@ LLM ─ control_next(seq, timeout) ─┐
                     bridge/strategies/engine.mjs
                     ├─ 读 config.json（mode / filterablePromptTypes / strategies）
                     ├─ 对每个启用的策略（builtin/ + user/）跑 evaluate(ctx)
-                    │     OR 语义：任一 true → 弹；全 false → 可过滤
+                    │     三态组合：任一 true → 弹；否则任一 false → 不弹；全弃权 → 弹（fail-safe）
                     ├─ active 且 ask=false → POST /act?seq&i=-1（decline）→ 等下一个窗口
                     └─ 每次判定追加 logs/filter/decisions-YYYYMMDD.jsonl
                                   │
@@ -26,7 +26,7 @@ LLM ─ control_next(seq, timeout) ─┐
 
 | 路径 | 作用 |
 |---|---|
-| `strategies/engine.mjs` | 引擎：加载策略、组装 `ctx`、`decide()`（OR 语义）、决策日志、统计 |
+| `strategies/engine.mjs` | 引擎：加载策略、组装 `ctx`、`decide()`（三态组合）、决策日志、统计 |
 | `strategies/config.json` | 唯一配置：`mode` / 过滤范围 / 每策略开关与参数 |
 | `strategies/_template.js` | 策略模板（复制到 `strategies/user/`） |
 | `strategies/builtin/*.js` | 内置策略（见 §7） |
@@ -46,6 +46,9 @@ LLM ─ control_next(seq, timeout) ─┐
 Copy-Item strategies/_template.js strategies/user/my-strategy.js
 
 # 2) 改 meta.id（唯一）与 evaluate()
+# 2.5) 跑引擎自测（三态组合/meta.match/非法值 fail-safe，5 项）
+node strategies/self-test.mjs
+
 # 3) 离线验证：拿一个 fixture（或自己在 shadow 日志里抄一个 prompt）
 node strategies/test.mjs --fixture fixtures/prompts/veiler-vs-opponent-monster.json --verbose
 node strategies/test.mjs --dir fixtures/prompts        # 全部跑一遍（含 select_trigger 样本：curMsg16 + chainSpecount127）
@@ -70,14 +73,16 @@ export const meta = {
 };
 
 export function evaluate(ctx) {
-  if (!ctx.now.isMyTurn || ctx.now.phase !== 4) return true;   // 保守：不归我管 → 弹
-  if (ctx.chain.depth === 0) return true;                      // 无连锁目标 → 弹
+  if (!ctx.now.isMyTurn || ctx.now.phase !== 4) return null;    // 不归我管 → 弃权（不要 return true）
+  if (ctx.chain.depth === 0) return null;                       // 无连锁目标 → 弃权
   if (ctx.chain.chainingTo && ctx.chain.chainingTo.isMine) return false; // 自己连锁自己 → 可过滤
-  return true;
+  return null;
 }
 ```
 
-> 写策略的第一原则：**不确定就 return true**。过滤错一个窗口（漏掉一个该发的效果）比多弹十次贵得多。
+> **第一原则：不归你管 → `return null`（弃权），不要 `return true`。**
+> `true` = "必须弹"，会否决别的策略的 `false`；弃权才不投票。不确定时也要小心：
+> 宁可弃权（让其它策略/兜底决定），只有"确定这个窗口该藏"才 `false`。
 
 ---
 
@@ -93,7 +98,7 @@ export function evaluate(ctx) {
    - `prompt.chainForced`（强制连锁）→ `ask:true`；
    - **`prompt.canDecline===false`（不能拒绝的窗口）→ `ask:true`，reason=`prompt cannot be declined`**；
    - 没有策略认领该窗口（`promptTypes` 都不匹配）且 `defaultAskWhenUncovered` → `ask:true`；
-   - 否则跑所有"认领"该类型的启用策略（每个独立超时；异常/超时按 `failSafeOnStrategyError` 默认 → `ask:true`），**OR 语义**；
+   - 否则跑所有"认领"该类型的启用策略（每个独立超时；异常/超时/非法返回值按 `failSafeOnStrategyError` 默认 → `ask:true`），按**三态组合规则**汇总（见 §3.2）；
 3. `active` 且 `ask:false` → `POST /act?seq=<seq>&i=-1`（= 拒绝/放弃）→ 记日志 → 继续循环；
    `shadow` → 记日志但**照常返回**该 prompt（`wouldFilter:true` 只是提示）；
 4. 返回时机：策略投 true / `timeout_ms` 用尽 / 跳过次数到 `maxSkipsPerCall`（默认 40）；
@@ -111,19 +116,45 @@ export const meta = {
   promptTypes: ['chain'],   // 认领的 prompt 类型（'chain'|'effectyn'|'yesno'|...；空=认领全部）
   defaultEnabled: true,     // 是否默认启用（config 可覆盖）
   timeoutMs: 50,            // 可选；默认 config.strategyTimeoutMs
+  // 可选：廉价预过滤；返回 false 直接弃权（不调用 evaluate）
+  match(ctx) { return true; },
 };
-export function evaluate(ctx) { /* return boolean | {ask, reason} | Promise */ }
+export function evaluate(ctx) { /* return true | false | null | {ask,reason} | Promise */ }
 ```
+
+### 3.1 `evaluate(ctx)` 是**三态**（不是布尔）
+
+| 返回值 | 含义 | 结果 |
+|---|---|---|
+| `true` | **ask**：这个窗口要问 LLM | 弹 |
+| `false` | **filter**：这个窗口可以自动 decline | 不弹（`active` 时真 decline） |
+| **`null` / `undefined` / `{ask:null}`** | **abstain（弃权）**：不表态，"不归我管" | 不投票，交给其它策略/兜底 |
+| `{ask:true, reason}` / `{ask:false, reason}` | 同 `true`/`false`，可带理由（进日志） | 弹 / 不弹 |
+| Promise | 支持 async；**超时**（默认 50ms）→ 视为异常 → 弹（fail-safe） | 弹 |
+| 其它值 / throw | 非法返回值或异常 | 弹（fail-safe），日志 `result:"error"` |
+
+> ⚠️ **重点：不归你管的窗口请 `return null`（弃权），不要 `return true`。**
+> 抛 `true` 意味着"必须弹"，会**否决**别的策略的 `false`；以前没有弃权语义，多条小策略无法共存，只能写成一个大策略。
+> 现在弃权不投票 → 多个策略可以各管一块（这是本版本的核心修复）。
+
+### 3.2 组合规则（三态）
+
+1. 任一策略投 **`true`** → **弹**；
+2. 否则任一策略投 **`false`** → **不弹**（`active` 时自动 decline）；
+3. 否则**全部弃权**（或没有策略认领该窗口）→ **弹**（fail-safe，`config.defaultAskWhenUncovered`）；
+4. 任一策略抛异常/超时/非法返回值 → **弹**（fail-safe），日志 `result:"error"`/`"timeout"`。
+
+> 顺序很重要：**`true` 是硬否决（一定会弹）**；`false` 只在没有 `true` 且无异常时生效；弃权不参与。
+> `meta.match(ctx)` 返回 `false` 等价于"该策略对本窗口弃权"（不会调用 `evaluate`），适合做便宜的窗口预筛。
+
+### 3.3 其它接口要点
 
 | 项 | 说明 |
 |---|---|
-| 返回 `true` / `{ask:true}` | 应该弹给 LLM（可以给 `reason`） |
-| 返回 `false` / `{ask:false}` | 这个策略认为可以过滤（只有**所有**认领策略都 false 且无异常时才真的过滤） |
-| 返回 Promise | 支持 async；**超时**（默认 50ms，`strategyTimeoutMs` / `meta.timeoutMs`）→ 视为异常 → 默认弹 |
-| 返回其它值 / throw | `failSafeOnStrategyError:true`（默认）→ 视为 `ask:true`（记 `invalid result`/`error`） |
 | 认领（`promptTypes`） | 只对该类型窗口运行；**不认领＝弃权**，不会让窗口被过滤掉 |
 | 未认领窗口 | `defaultAskWhenUncovered:true` 时直接弹（fail-safe） |
 | `ctx.config` | 本策略在 `config.strategies[<id>].config` 里的自定义参数（策略自己解释） |
+| `meta.match` | 返回 `false` → 直接弃权；抛异常/超时 → 与 `evaluate` 一样 fail-safe 弹 |
 
 > **不要**在策略里发 HTTP / 写文件 / sleep：引擎给的时间预算只有几十毫秒；需要状态用 `ctx.memory`。
 
@@ -234,7 +265,7 @@ export function evaluate(ctx) { /* return boolean | {ask, reason} | Promise */ }
 | `mode` | `"shadow"` | `off`=完全不过滤不记录；`shadow`=**只记录**（照常弹，安全默认）；`active`=真过滤（`ask:false` 时自动 `decline`） |
 | `autoAnswer` | `"decline"` | 被过滤窗口的应答方式（目前只支持 chain：`i=-1`） |
 | `filterablePromptTypes` | `["chain"]` | 引擎**允许**过滤的 prompt 类型；其它类型一律弹 |
-| `defaultAskWhenUncovered` | `true` | 没有策略认领该窗口时 → 弹（fail-safe） |
+| `defaultAskWhenUncovered` | `true` | **全员弃权/没有策略认领该窗口时的兜底**：`true`=弹（fail-safe）；设为 `false` 才会"没人管就不过滤" |
 | `failSafeOnStrategyError` | `true` | 策略异常/超时 → 弹 |
 | `strategyTimeoutMs` | `50` | 单策略超时（`meta.timeoutMs` 可覆盖） |
 | `maxSkipsPerCall` | `40` | `control_next` 单次调用最多跳过几个窗口（防死循环） |
@@ -293,17 +324,19 @@ Get-Content $f | ForEach-Object { $e = $_ | ConvertFrom-Json
 
 ### 7.1 `handtrap-reactive`（默认开）
 
-**行为**：只有当本窗口的可发动卡**全部**在 `config.only`（默认：效果遮蒙者/无限泡影/灰流丽/增殖的G），且满足一个"值得问"的时机（`config.interesting`）时才弹；否则返回 `ask:false`。
+**行为**：只有当本窗口的可发动卡**全部**在 `config.only`（默认：效果遮蒙者/无限泡影/灰流丽/增殖的G），且满足一个"值得问"的时机（`config.interesting`）时才弹（`true`）；只有手坑、但没有"值得问"的时机 → `false`（过滤）。
+**不属于自己的窗口 → `null`（弃权）**，不再越权 `true`，所以可以和别的策略共存。
 `interesting` 取值：
 - `opponent_monster_effect`：连锁对象是**对手怪兽效果**（`chain.chainingTo.loc===4 && !isMine`）；
 - `new_monster`：recentEvents 里有召唤/特召（`MSG_SUMMONING..FLIPSUMMONED` = 60–65）；
 - `phase_change`：recentEvents 里有阶段变化（`MSG_NEW_PHASE` = 41）。
 
-**任何候选不在 `only` 里** → 直接 `ask:true`（不越权）。
+**任何候选不在 `only` 里 / 没有候选 / `only` 为空** → `null`（弃权）。
 
 ### 7.2 `dedupe-same-code`（默认**关**）
 
-**行为**：同一回合内同一卡号最多问 `config.maxPerTurn`（默认 1）次；之后只含"已问过卡号"的窗口返回 `ask:false`。
+**行为**：同一回合内同一卡号最多问 `config.maxPerTurn`（默认 1）次；之后只含"已问过卡号"的窗口返回 `false`（过滤）。
+**没有候选 / `maxPerTurn<=0`（关闭）→ `null`（弃权）**，不否决其它策略。
 用 `ctx.memory` 记 `{turn, counts{code:N}}`。**默认关**：它可能藏掉你其实想看的第二次选择；确认模式后再开。
 
 ---
@@ -313,12 +346,15 @@ Get-Content $f | ForEach-Object { $e = $_ | ConvertFrom-Json
 1. **永远先 shadow**：`mode:"shadow"` 下不可能改变对局，只写日志；跑几局+复看日志再切 `active`。
 2. **别指望过滤 forced / 非 filterable / 不可拒绝的窗口**：引擎已硬保护（`chainForced`、`filterablePromptTypes`、
    `canDecline===false`、未认领窗口），策略在这些窗口上写什么都不生效——也不需要写。
-3. **比"误杀"更保守**：漏掉一个"抽到时特召"的成本 >> 多弹十次；不确定就 `true`。
-4. **只用 fixtures 回归**：改完 `node strategies/test.mjs --dir fixtures/prompts`，全部策略的结果要符合预期；
-   新发现的典型窗口用 shadow 日志抄成 fixture 存进 `fixtures/prompts/`。
-5. **不要做"跨窗口的状态推断"以外的事**：策略应该快（<50ms）、纯函数（除 `ctx.memory`）、不发网络请求。
-6. **一次只加一条策略**：同时加多条又切 active，出问题不知道谁干的；`control_filter_stats` 的 per-strategy 计数能定位。
-7. **`mode:"off"` 是逃生门**：线上觉得不对劲 → 改 `off` 重启 MCP server，立即回到"全部弹"。
+3. **不属于你的窗口必须弃权（`return null`），不要 `return true`**：`true` 会否决其它策略的 `false`，
+   多个小策略就无法共存（旧版的设计缺陷）；弃权不投票，各管一块。
+4. **比"误杀"更保守**：漏掉一个"抽到时特召"的成本 >> 多弹十次；不确定就弃权（让别人/兜底决定），
+   只有确定该藏才 `false`。
+5. **只用 fixtures 回归**：改完 `node strategies/test.mjs --dir fixtures/prompts`，全部策略的结果要符合预期；
+   新发现的典型窗口用 shadow 日志抄成 fixture 存进 `fixtures/prompts/`。引擎本身的组合规则用 `node strategies/self-test.mjs` 回归。
+6. **不要做"跨窗口的状态推断"以外的事**：策略应该快（<50ms）、纯函数（除 `ctx.memory`）、不发网络请求。
+7. **一次只加一条策略**：同时加多条又切 active，出问题不知道谁干的；`control_filter_stats` 的 per-strategy 计数能定位。
+8. **`mode:"off"` 是逃生门**：线上觉得不对劲 → 改 `off` 重启 MCP server，立即回到"全部弹"。
 
 ---
 
@@ -334,19 +370,37 @@ Get-Content $f | ForEach-Object { $e = $_ | ConvertFrom-Json
 策略写法建议：
 
 ```js
-// 依赖新字段的策略：字段缺失就放行，不要猜
-if (!ctx.prompt.windowType || !ctx.recentEvents.length) return true;
+// 依赖新字段的策略：字段缺失就弃权（不要越权 true/false）
+if (!ctx.prompt.windowType || !ctx.recentEvents.length) return null;
 ```
 
 ---
 
-## 10. 排错
+## 10. 引擎自测（`strategies/self-test.mjs`）
+
+```powershell
+node bridge/strategies/self-test.mjs
+```
+
+跑 5 项组合规则回归（全部应 PASS）：
+1. `true` + 弃权 → **弹**；
+2. `false` + 弃权 → **不弹**（弃权不否决）；
+3. 全部弃权 → **弹**（fail-safe）；
+4. `meta.match=false` → 弃权（不调用 `evaluate`）；
+5. 非法返回值（如 `"yes"`）→ `result:"error"` + **fail-safe 弹**。
+
+自测策略在 `strategies/selftest/`（正常）与 `strategies/selftest-error/`（非法值）——**别把测试策略放进 `user/`**。
+
+---
+
+## 11. 排错
 
 | 症状 | 检查 | 处理 |
 |---|---|---|
 | 策略没生效 | `control_filter_stats` 的 `loadErrors`；`strategies[]` 里 `enabled` | 修语法/`meta.id`；`config.strategies.<id>.enabled=true` |
 | 全是 `ask=true` | `control_filter_stats.mode`（shadow 也会记录）；`filterablePromptTypes` 是否含该类型 | 确认窗口类型是 `chain`；看日志 `decision.reason` |
 | 切 active 后对局卡住 | `control_next` 返回 `error:'maxSkipsPerCall reached'` 或 `control_next timeout` | 降低 `maxSkipsPerCall`？不——先查策略是否把**该弹的**窗口投了 false；把 `mode` 改回 `shadow` |
-| 策略报错/超时 | 日志 `results[]` 里 `result:"error"/"timeout"` + `error` 文本 | 修策略；`failSafeOnStrategyError` 默认保证不会因此漏窗口 |
+| 策略报错/超时/非法值 | 日志 `results[]` 里 `result:"error"/"timeout"` + `error` 文本 | 修策略（返回值必须是 `true/false/null/{ask}`）；`failSafeOnStrategyError` 默认保证不会因此漏窗口 |
+| 别的策略好像"被否决" | 日志 `results[]` 里是否有别的策略 `result:true` | 那个策略在不属于它的窗口**应该弃权（null）**；`true` 是硬否决 |
 | 日志没写 | `logDecisions` / `mode=off` / 目录权限 | 打开 `logDecisions`；确认 `logs/filter/` 可写 |
-| 想离线复现 | `node strategies/test.mjs --fixture <file> --verbose` | 从 shadow 日志抄 prompt 存成 fixture |
+| 想离线复现 | `node strategies/test.mjs --fixture <file> --verbose`；`node strategies/self-test.mjs` | 从 shadow 日志抄 prompt 存成 fixture |

@@ -444,3 +444,20 @@
   2. **mask 0x9**：actions = 表攻 + `defense position (face-down DEF / set)`，选它 **`i=8`** 推进（证据 `position-ignore-quick-20261127-175018/`）。
   3. **`ignore` 不吞我方诱发**：默认 `KEEP_OWN=1` 时「盈彩月夜之灯 库露雪」抽卡诱发 prompt 正常弹出（`chainCandidates isMine=true`、actions 有 chain/decline）；`YGO_CHAIN_IGNORE_KEEP_OWN=0` 无窗口（旧行为）（证据 `position-ignore-ignore-20261127-175737/`）。
   4. **回归**：四态 chainMode 全 PASS（进局默认 normal、切换 <1s）、`retry=0`、无 eof。
+
+---
+
+## 24. 2026-12-03 策略返回值无弃权语义（设计缺陷）
+
+- **现象**：策略库只有布尔 + "OR 语义"（任一 `true` 就弹），**没有"不表态"的返回态**。于是策略在"不归我管"的窗口必须 `return true` 才能避免误过滤——而 `true` 在 OR 下会**否决**别的策略的 `false`，导致：**多条小策略无法共存**，想把 `handtrap-reactive` + `dedupe-same-code` 一起用就只能写成一个巨型策略；组合结果不可预测（谁 return true 谁说了算）。
+- **根因**：`evaluate()` 契约只有 `true/false`（`null` 被当作非法值 fail-safe 弹），组合规则是二值 OR，缺少"弃权（abstain）"这一档；内置策略也用 `return true` 表达"不是我的窗口"。
+- **修复（分支 `feat/strategy-filter`，commit `7c56fec`）**：
+  - `evaluate(ctx)` 改**三态**：`true`=ask（弹）/ `false`=filter（不弹，bridge 自动 decline）/ **`null`/`undefined`/`{ask:null}`=abstain（弃权，不投票）**；`{ask:true|false, reason}` 同义；
+  - 可选 **`meta.match(ctx) -> boolean`**：返回 `false` 直接弃权（不调用 `evaluate`），用于廉价窗口预筛；`meta.match` 异常/超时同样 fail-safe 弹；
+  - **组合规则**：① 任一 `true` → 弹；② 否则任一 `false` → 不弹；③ 否则全弃权（或无人认领）→ 弹（`defaultAskWhenUncovered`）；④ 异常/超时/**非法返回值** → 弹（fail-safe，results 记 `error`/`timeout`）；
+  - 内置 `handtrap-reactive`/`dedupe-same-code` 改为不属于自己窗口时 `return null`；
+  - 日志/统计：`decision.results[].result` 枚举加 **`abstain`**，`control_filter_stats.byStrategy` 加 `abstain` 计数；`_template.js` 改三态说明；
+  - 新增 `strategies/self-test.mjs`（`selftest/` + `selftest-error/`），5 项全 PASS：`true+abstain→ask`、`false+abstain→filter`（弃权不否决）、全弃权→ask、`meta.match=false`→abstain、非法值→`error`+fail-safe。
+- **影响**：多个小策略可各管一块、可组合；"不归我管"不再需要越权 `true`，误否决风险消除；非法返回值仍由 fail-safe 兜住（不会静默漏窗口）。
+- **文档**：`docs/STRATEGIES.md` §3（三态表 + `meta.match` + 组合规则 + "不归我管请返回 null"）、§7 内置策略、§8 安全守则、§10 引擎自测；`MCP-INTERFACE.md` §5.12（三态/结果枚举/`abstain` 统计）；`README.md` 更新记录。
+- **验证**：`node strategies/self-test.mjs` → **5 passed, 0 failed**（离线、不连客户端）；`node strategies/test.mjs --dir fixtures/prompts` 4 个 fixture 正常判定。

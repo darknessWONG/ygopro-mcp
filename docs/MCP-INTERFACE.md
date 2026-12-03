@@ -745,6 +745,8 @@ LLM 想回答"**我赢了吗/为什么赢/大比分多少/比赛结束没**"时�
 | **`shadow`（默认）** | **只记录**"如果过滤会怎样"（日志 `wouldFilter`），**仍然全部弹**——安全观察期 |
 | `active` | 策略 `ask:false` 的窗口**真的自动放弃**（`POST /act?seq&i=-1`）并继续等下一个窗口 |
 
+**策略返回三态 + 组合规则**（详见 `STRATEGIES.md` §3）：`evaluate(ctx)` 返回 `true`=ask（弹）/ `false`=filter（自动 decline）/ **`null`/`undefined`/`{ask:null}`=abstain（弃权，不投票）**，可选 `meta.match(ctx)` 返回 `false` 直接弃权。组合：**任一 `true` → 弹；否则任一 `false` → 不弹；全弃权 → 弹（fail-safe）；异常/超时/非法值 → 弹**（results 记 `error`/`timeout`）。弃权不投票，所以多个小策略可以共存；"不归我管"千万不要 `return true`（会否决别人的 `false`）。
+
 **`control_next` 与 `control_wait_prompt` 的关系**：
 
 | 场景 | 用哪个 |
@@ -773,8 +775,11 @@ LLM 想回答"**我赢了吗/为什么赢/大比分多少/比赛结束没**"时�
 - 配置：`bridge/strategies/config.json`
 - 日志：`bridge/logs/filter/decisions-YYYYMMDD.jsonl`（每行：`ts/mode/prompt 摘要/decision{ask,reason,type,windowType,results[]}/action/elapsedMs`）
 
-**`control_filter_stats` 返回**：`mode`、`decisions`、`surfaced`、`filtered`、`shadowFiltered`、`byStrategy{id:{true,false,error,timeout,ignore}}`、
+**`control_filter_stats` 返回**：`mode`、`decisions`、`surfaced`、`filtered`、`shadowFiltered`、`byStrategy{id:{true,false,abstain,error,timeout,ignore}}`、
 `filterablePromptTypes`、`autoAnswer`、`maxSkipsPerCall`、`strategies[{id,name,enabled,promptTypes}]`、`configPath`、`logDir`、`loadErrors`。
+
+> `decision.results[].result` 枚举：`true`（ask）/ `false`（filter）/ **`abstain`（弃权）** / `error` / `timeout`。
+> 复盘时若看到"明明该过滤却没过滤"，先看是否有别的策略投了 `true`（硬否决）或 `error`/`timeout`（fail-safe）。
 
 **要点**：
 - 引擎硬保护：`chainForced`（强制连锁）、非 `filterablePromptTypes`（默认只有 `chain`）、无策略认领的窗口 → **一律弹**（fail-safe）；策略异常/超时也弹。
