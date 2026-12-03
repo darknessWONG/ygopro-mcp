@@ -38,9 +38,9 @@ const TIMEOUT = Math.max(200, Number(opt('timeout', 1500)) || 1500);
 
 // Fingerprint of the client build this bridge is developed/tested against (see README).
 const EXPECTED = {
-  size: 6338048,
-  mtime: '2026-11-27 17:22:16',
-  sha256: '99FC53A3B2A7121A7EFBCF81A312F9499E603E8122ED6C37CC326C9B023C0708',
+  size: 6340096,
+  mtime: '2026-12-03 14:17:03',
+  sha256: 'C7E0BFD4508C78E1652F4031AC03E492A67977A1FCE1BF588F7B5DE2F4FB976B',
 };
 
 const C = { green: (s) => `[GREEN]  ${s}`, yellow: (s) => `[YELLOW] ${s}`, red: (s) => `[RED]    ${s}`, info: (s) => `[INFO]   ${s}` };

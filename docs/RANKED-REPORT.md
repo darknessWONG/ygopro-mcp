@@ -453,15 +453,19 @@
   - **BUG-6（对手掉线卡死局）**：对手 T1 掉线后 `/net = {connected:false, closeReason:"error", joined:false, inDuel:true, alive:false, state:"disconnected"}`，`/state = {inDuel:true, started:true, turn:1, winPlayer:-1}`；`POST /leave`（`control_leave`）返回 `{"ok":true}` 但**状态完全不变**（发两次也没用）→ **只能重启客户端**。
   - **BUG-9（DUEL_END 后不复位）**：Bo3 赢下 2:0 后 `lastStoc=STOC_DUEL_END`、`/state.match.over=true`，但 `/state.inDuel=true / started=true` 一直挂着 → 只能重启。`/match` 读比分正常。
 - **根因**：control 模式下 `STOC_DUEL_END` / 掉线路径卡在 `actionSignal.Wait()` / `closeDoneSignal.Wait()`（等待者在阻塞点收不到唤醒），导致其后的 `dInfo` 复位（`isStarted/isInDuel/turn` 清零）**执行不到**；`inDuel/started` 来自 `dInfo`，`joined/connected` 来自 socket，两者永久矛盾。旧版还会误导守卫（`empty-room-guard` 靠 `started && inDuel` 判开局）。
-- **修复（新分支 `fix/duel-end-reset`，poc 出 build 中；指纹待定）**：
-  - `NotifyDuelEnded(reason)`：清 awaiting/prompt/chain、置 `g_duelEnded=true`、`g_seq++` 唤醒所有等待者；
+- **修复（`2026-12-03 14:17:03 / 6,340,096 / C7E0BFD4…976B`，分支 `fix/duel-end-reset`）**：
+  - `Control::SuppressModals()` + `NotifyDuelEnded(reason)`：`STOC_DUEL_END`/掉线/analyze-error/`/leave` 在控制模式下**跳过无人点击的模态等待**，先复位 `g_awaiting/g_promptSnap/g_seq/g_duelEnded`（日志 `DUEL_END reset reason=..`）；
   - 快照在 `g_duelEnded` 时强制 `started=false / inDuel=false / awaiting=false / curMsg=0` 并清链；
   - `/state.deadGame` + `/net.deadGame`：`g_duelEnded || (started && !joined)`（驱动侧一眼判死局，不用自己拼条件）；
   - `/leave` 进 handler **立即** `NotifyDuelEnded("leave")` 再排 Leave action（socket 已断也能清）；
-  - 相关观测：`/net.gameMsgAgeMs` + `GAME MSG STALL` 日志（BUG-7"第二局开始后收不到包"）；`/prompt.mySeat`（BUG-8：`ctrl`=服务端座位、`isMine==(ctrl==mySeat)`，`recentEvents[].ctrl` 同口径）。
+  - 相关观测：`/net.gameMsgAgeMs` + `GAME MSG STALL`（>10s 每 5s）+ `DUEL_START waiting for MSG_START`（BUG-7"第二局开始后收不到包"）；`/prompt.mySeat`（BUG-8：`ctrl`=服务端座位、`isMine==(ctrl==mySeat)`，`recentEvents[].ctrl` 同口径）；`YGO_SUPPRESS_MODALS=0` 保持旧弹窗行为。
 - **影响**：修复后 match over / 对手掉线**不需要重启客户端**（`/leave` 重排即可），排位连续跑不再白丢一段；驱动侧死局守卫可用 `deadGame` 单字段判定。
 - **文档**：`MCP-INTERFACE.md` §5.7（`deadGame`/`gameMsgAgeMs`/死局判定）、§5.6（`match.over` ≠ 已复位）、§5.8（`/leave` 一进 handler 复位）、§4.1（`/state.deadGame`）、§4.2（`/prompt.mySeat`）；`PLAYBOOK-FULL.md` §3.11 生命周期 + §8 两行排错；`STRATEGIES.md` §4.5（`recentEvents[].ctrl` 服务端座位）。
-- **验证**：待 bot-scout（PASS 后本节补证据）。
+- **验证（bot-scout `ranked/logs/duel-end-reset-validation.md`，正式 exe `2026-12-03 14:17:03 / 6,340,096 / C7E0BFD4…976B`；host 7792 / guest 7793 / LAN 7912）4 组 PASS**：
+  1. **match（Bo3 2:1，`duel-end-match-20261203-144853/`）**：`/state = {inDuel:false, started:false, deadGame:true, match.over:true, gamesWonLocal:2, lastReasonName:"SURRENDER"}`；`/net.deadGame=true`；**不重启客户端**直接 `/host`+guest `/join`+`/ready`+`/start` 成功开新局；日志 `DUEL_END reset reason=STOC_DUEL_END`（双方）。
+  2. **disconnect（杀 guest，`duel-end-disconnect-20261203-144956/`）**：host `/state` 立即 `inDuel=false, started=false, deadGame=true`（`match.lastReasonName="DISCONNECT"`、`winPlayer=1`）、`/net.deadGame=true`；`POST /leave` 返回后状态立即清；随后 `/host?match=0` → `ok:true`；日志 `DUEL_END reset reason=STOC_DUEL_END` + `reason=leave`。
+  3. **BUG-7 观测（`duel-end-bug7-20261203-145042/`）**：`/net.gameMsgAgeMs` 18s 空闲递增 `406→…→14110ms`，收到 STOC 后归零重计；**抓到 3 条 `GAME MSG STALL`**（`ageMs=10016/15016 stoc=STOC_TIME_LIMIT awaiting=0`）；`DUEL_START waiting for MSG_START` 出现。
+  4. **BUG-8 `ctrl`/`isMine` 自证（`duel-end-bug8-20261203-145149/`）**：`/prompt.mySeat` guest=1、host=0（与 `/state.mySeat` 一致）；`isMine == (ctrl == mySeat)` 成立（host 自己召唤 `ctrl0/isMine true`；guest `mySeat=1` 看对手 `ctrl0/isMine false`）；**报告"ctrl 错"是误读**。全程 `retry=0`、无 eof。
 
 ## 24. 2026-12-03 策略返回值无弃权语义（设计缺陷）
 
