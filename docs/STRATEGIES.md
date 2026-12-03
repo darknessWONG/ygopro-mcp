@@ -217,6 +217,7 @@ export function evaluate(ctx) { /* return true | false | null | {ask,reason} | P
 ### 4.5 `ctx.recentEvents` — 最近游戏事件（新客户端才有）
 
 数组，元素 `{id, name, code, ctrl, isMine, loc, ts}`；`id` 是内核 `MSG_*` 编号（如 `60..65` 召唤/特召、`41` 阶段变化）。
+**`ctrl` 是服务端座位**（与 `hand`/`chainStack` 一致），**恒有 `isMine == (ctrl === mySeat)`**（BUG-8 统一；`mySeat` 见 `ctx.now.mySeat` / `/prompt.mySeat`）。
 旧客户端可能为空 → 策略应保守返回 `true`。
 
 ### 4.6 `ctx.field` — 场面计数

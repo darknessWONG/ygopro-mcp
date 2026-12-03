@@ -407,7 +407,10 @@ control_act({ seq: <当前 seq>, hex: "000201" })
 
 **报告**：`control_match()` → `summary`（例：`比赛结束：你赢了这场 Bo3（2:0）。最后一局原因：对手掉线/失联（DISCONNECT）`）。
 
-**收尾**：`control_leave()`（`POST /leave`，干净回主菜单）→ 杀客户端 → 重新排队（`get-room.mjs`）。卡住时也用它（优先于 `control_surrender`）。
+**收尾**：`control_leave()`（`POST /leave`，干净回主菜单）→ 重新排队（`get-room.mjs`）。卡住时也用它（优先于 `control_surrender`）。
+
+**生命周期（新 build 起，`fix/duel-end-reset`）**：`STOC_DUEL_END` / 掉线后 `inDuel/started` 会自动复位（`/state.deadGame` 变 false），**match over 后不需要重启客户端**——直接 `/leave` 重排即可。
+旧版（≤ 本 build）会卡在 `actionSignal.Wait()`/`closeDoneSignal.Wait()`，`/leave` 返回 ok 但状态不变 → 只能重启客户端；驱动侧临时用 `/net.deadGame`（或 `inDuel && !joined`）判死局再重启。
 
 ### 3.12 异常与判定（每种都给"依据 + 动作 + 日志关键字"）
 
@@ -776,6 +779,8 @@ YGO_CONTROL_PORT=7789 YGO_TP=2 YGO_SIDE_AUTO=1 .\YGOPro.exe -h 127.0.0.1 -p 7911
 
 | 症状 | 可能原因 | 检查（命令/字段/日志） | 处理 |
 |---|---|---|---|
+| **对局结束后 `inDuel/started` 不清**（`match.over=true` 但状态还挂着） | 旧版 control 模式卡在 `actionSignal.Wait()`，复位执行不到（BUG-9） | `/state.inDuel`,`/state.started`,`/state.deadGame`,`/net.deadGame` | **升级客户端**（新 build 起自动复位，`/leave` 也会复位）；旧版临时用 `net.deadGame`（或 `inDuel && !joined`）判死局后重启 |
+| **对手掉线后 `/leave` 无效**（返回 ok 但 `inDuel` 不变） | 旧版 socket 断后 `closeDoneSignal.Wait()` 阻塞，复位执行不到（BUG-6） | `/net.joined`,`/net.closeReason`,`/net.deadGame`,`/state.deadGame` | **升级客户端**；旧版 `deadGame` 判死局后重启客户端；新 build `/leave` 一进 handler 就先复位 |
 | **想看过滤详情/为什么某窗口被挡** | 策略库 `shadow`/`active` 判定 | `control_filter_stats`（模式/计数/`loadErrors`）+ `bridge/logs/filter/decisions-*.jsonl` | 看 `decision.ask/reason/results[]`；调 `strategies/config.json`；不确定改回 `mode:"shadow"`（见 `STRATEGIES.md`） |
 | `control_wait_prompt` 一直超时 | 还没开局/对手回合 | `/state.turn`,`/state.awaiting`,`/lobby.bothReady` | 等到 `awaiting=true`；别硬发动作 |
 | `wait_prompt` 立即返回、`seq` 不变 | 唤醒条件含 `!awaiting` | `/state.pipeline.awaiting` | 过滤 `awaiting && seq>lastSeq` |

@@ -447,6 +447,22 @@
 
 ---
 
+## 23. 2026-12-03 DUEL_END / 掉线后状态不复位（BUG-6/9）
+
+- **现象**：
+  - **BUG-6（对手掉线卡死局）**：对手 T1 掉线后 `/net = {connected:false, closeReason:"error", joined:false, inDuel:true, alive:false, state:"disconnected"}`，`/state = {inDuel:true, started:true, turn:1, winPlayer:-1}`；`POST /leave`（`control_leave`）返回 `{"ok":true}` 但**状态完全不变**（发两次也没用）→ **只能重启客户端**。
+  - **BUG-9（DUEL_END 后不复位）**：Bo3 赢下 2:0 后 `lastStoc=STOC_DUEL_END`、`/state.match.over=true`，但 `/state.inDuel=true / started=true` 一直挂着 → 只能重启。`/match` 读比分正常。
+- **根因**：control 模式下 `STOC_DUEL_END` / 掉线路径卡在 `actionSignal.Wait()` / `closeDoneSignal.Wait()`（等待者在阻塞点收不到唤醒），导致其后的 `dInfo` 复位（`isStarted/isInDuel/turn` 清零）**执行不到**；`inDuel/started` 来自 `dInfo`，`joined/connected` 来自 socket，两者永久矛盾。旧版还会误导守卫（`empty-room-guard` 靠 `started && inDuel` 判开局）。
+- **修复（新分支 `fix/duel-end-reset`，poc 出 build 中；指纹待定）**：
+  - `NotifyDuelEnded(reason)`：清 awaiting/prompt/chain、置 `g_duelEnded=true`、`g_seq++` 唤醒所有等待者；
+  - 快照在 `g_duelEnded` 时强制 `started=false / inDuel=false / awaiting=false / curMsg=0` 并清链；
+  - `/state.deadGame` + `/net.deadGame`：`g_duelEnded || (started && !joined)`（驱动侧一眼判死局，不用自己拼条件）；
+  - `/leave` 进 handler **立即** `NotifyDuelEnded("leave")` 再排 Leave action（socket 已断也能清）；
+  - 相关观测：`/net.gameMsgAgeMs` + `GAME MSG STALL` 日志（BUG-7"第二局开始后收不到包"）；`/prompt.mySeat`（BUG-8：`ctrl`=服务端座位、`isMine==(ctrl==mySeat)`，`recentEvents[].ctrl` 同口径）。
+- **影响**：修复后 match over / 对手掉线**不需要重启客户端**（`/leave` 重排即可），排位连续跑不再白丢一段；驱动侧死局守卫可用 `deadGame` 单字段判定。
+- **文档**：`MCP-INTERFACE.md` §5.7（`deadGame`/`gameMsgAgeMs`/死局判定）、§5.6（`match.over` ≠ 已复位）、§5.8（`/leave` 一进 handler 复位）、§4.1（`/state.deadGame`）、§4.2（`/prompt.mySeat`）；`PLAYBOOK-FULL.md` §3.11 生命周期 + §8 两行排错；`STRATEGIES.md` §4.5（`recentEvents[].ctrl` 服务端座位）。
+- **验证**：待 bot-scout（PASS 后本节补证据）。
+
 ## 24. 2026-12-03 策略返回值无弃权语义（设计缺陷）
 
 - **现象**：策略库只有布尔 + "OR 语义"（任一 `true` 就弹），**没有"不表态"的返回态**。于是策略在"不归我管"的窗口必须 `return true` 才能避免误过滤——而 `true` 在 OR 下会**否决**别的策略的 `false`，导致：**多条小策略无法共存**，想把 `handtrap-reactive` + `dedupe-same-code` 一起用就只能写成一个巨型策略；组合结果不可预测（谁 return true 谁说了算）。

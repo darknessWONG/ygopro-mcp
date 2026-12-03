@@ -280,7 +280,8 @@ guest 应为 `seat=1 isFirst=0`、host `seat=0 isFirst=1`（`selftype` 依赖服
 |---|---|---|
 | `valid` | bool | 快照是否可用（未进对局时为 false） |
 | `inDuel` | bool | `dInfo.isInDuel`：是否在决斗中 |
-| `started` | bool | `dInfo.isStarted`：客户端认为决斗已开始。**注意与 `/health.started` 不同** |
+| `started` | bool | `dInfo.isStarted`：客户端认为决斗已开始。**注意与 `/health.started` 不同**；新 build 在 `DUEL_END`/掉线后会被复位（旧版会一直挂 true → 卡死局） |
+| **`deadGame`** | bool | **新 build**：死局标记 `g_duelEnded \|\| (started && !joined)`；`true` = 对局已结束/连接已断但状态没复位（`/leave` 时也用它判断是否需要强制复位） |
 | `turn` | int | 回合数 |
 | `lp` | [int,int] | `[玩家0, 玩家1]` LP（按 server 座位） |
 | `phase` / `phaseName` | int / string | 相位：`DRAW/STANDBY/MAIN1/BATTLE_START/BATTLE_STEP/DAMAGE/DAMAGE_CAL/BATTLE_END/MAIN2/END` |
@@ -338,6 +339,7 @@ guest 应为 `seat=1 isFirst=0`、host `seat=0 isFirst=1`（`selftype` 依赖服
 | 字段 | 含义 |
 |---|---|
 | `seq` / `curMsg` / `turn` / `awaiting` | 同 §4.1；`awaiting=true` 表示该答了 |
+| **`mySeat`** | **新 build**：真实服务端座位（0/1）——给"没有 `/state` 时自证敌我"用；`ctrl === mySeat` 即我方。与 `/state.mySeat` 一致（BUG-8 自证字段） |
 | `summonable` / `spsummonable` / `msetable` / `ssetable` | 通常召唤 / 特召 / 盖怪 / 盖魔陷 的候选数 |
 | `reposable` / `activatable` / `attackable` | 可改表示形式 / 可发动 / 可攻击 数量 |
 | `chains` | **历史遗留**：可连锁项数（与 §6 的 `chainStack` 无关，勿混） |
@@ -600,6 +602,10 @@ LLM 想回答"**我赢了吗/为什么赢/大比分多少/比赛结束没**"时�
 | `gamesWonLocal` / `gamesWonOpp` | 大比分（你 / 对手）；缺失时 `control_match` 会按 `games[]` 计数 |
 | `lastWinnerLocal` / `lastReasonName` | 最后一局你是否赢 / 原因原名（`LP_ZERO` 等） |
 
+> **注意（BUG-9 / 新 build）**：`match.over=true` 只说明"整场结束了"，**不代表状态已复位**。
+> `STOC_DUEL_END` 后新 build 会复位 `inDuel/started`（`/state.deadGame` 变 false），旧版则一直挂 true → 死局只能重启客户端。
+> 判"死局"一律看 **`/state.deadGame` 或 `/net.deadGame`**（`== /net` 同源），不要只看 `inDuel`。
+
 **原因翻译（`control_match` 自动做）**
 
 | 原名 | 你赢时 | 你输时 |
@@ -645,6 +651,7 @@ LLM 想回答"**我赢了吗/为什么赢/大比分多少/比赛结束没**"时�
 | `lastNetMsg` | `{id,text,ageMs}` 最近一条系统消息（`STOC_CHAT`） |
 | 诊断（新 build） | `ourTurn`/`oppTurn`/`timeLeft`/`clockFresh`：看门狗诊断；`timeLeft` 是客户端认为的我方剩余秒数，`clockFresh` = 该值是否在 3s 内刚刷新（`false`=旧值，**不构成豁免**） |
 | **stall 诊断（`15:34:59` 起）** | **`stallMs`** = 对局中无入站 STOC 的毫秒数；**`oppTimeLeft`** = 对手剩余时间；**`oppClockFresh`** = 对手倒计时是否 3s 内刚刷新。**`stallMs>120000 && oppClockFresh=false` = 对方客户端/服务端卡住**（不是我们掉线，也不是对手长考）→ 离桌重排。日志 `NET STALL since=.. awaiting=.. ourTurn=.. oppClockFresh=.. oppTimeLeft=.. state=..`（`YGO_STALL_WARN_MS` 默认 120000，每 30s，仅诊断不影响判死） |
+| **死局/复位（新 build）** | **`deadGame`** = 死局：`g_duelEnded \|\| (started && !joined)`（对局已结束但 `inDuel/started` 没复位，或对手掉线后 `inDuel` 还挂着）；**`gameMsgAgeMs`** = 距最近一条 game message（`STOC_GAME_MSG`）的毫秒数，配合日志 `GAME MSG STALL` 判断"第二局开始后收不到包"。**卡死局判定：`deadGame==true` 或 `inDuel && !joined`；`/leave` 清不掉时看这个** |
 | `net.heartbeat` | 客户端日志 `NET heartbeat alive=.. state=.. since=.. ourTurn=.. oppTurn=.. awaiting=.. timeLeft=.. clockFresh=..`；**只在空闲（`since>10s`）时每 15s 打一次**，连续操作/有包时不打——这是看门狗诊断日志，不是故障（要"无条件定时心跳"需后续版本加） |
 
 **怎么判**：
@@ -655,7 +662,8 @@ LLM 想回答"**我赢了吗/为什么赢/大比分多少/比赛结束没**"时�
 | `state=probe_failed`、`alive=true` | 探活失败但未判死（`11:31:00+` 正常） | 不用处理；继续观察 |
 | `alive=false` 或 `state=confirmed_dead` | 被动静默判死（`sinceLastStoc` 超阈值） | 存证 → 中止本场 → `/leave` 重排 |
 | `state=disconnected`（`closeReason=eof/error`） | 真实断线 | 中止本场；可选 `/join` 同房重连（有 journal） |
-| `lastStocName=STOC_DUEL_END` | 对局正常结束 | 用 `control_match` 报结果，`/leave` 重排 |
+| `lastStocName=STOC_DUEL_END` | 对局正常结束 | 用 `control_match` 报结果，`/leave` 重排（新 build 起状态会复位，不需要重启客户端） |
+| **`deadGame==true` / `inDuel && !joined`** | **卡死局**（DUEL_END 后未复位 / 对手掉线后状态挂着；`/leave` 清不掉） | 新 build：`/leave` 一进 handler 就复位；仍清不掉 → 判死局重启客户端（旧版只能重启） |
 | `sinceLastStoc` 持续增长但 `alive=true` | 对手在长考/长展开 | 继续等（不是掉线），每 15–30s 再看 |
 
 > 注意：`NET DEAD reason=probe-fails` 只存在于旧版；当前版（`11:31:00+`）死因只有**真实断开**（`eof`/`error`）或**被动静默**（`idle-no-packet`）。`NET DEAD reason=idle-no-packet` 的 `since`/`eff` 在客户端日志里。
@@ -675,6 +683,11 @@ LLM 想回答"**我赢了吗/为什么赢/大比分多少/比赛结束没**"时�
 **不要用**：对局还有救、只是对手在长考（`oppClockFresh=true`）——离桌等于放弃本场。
 
 **返回**：`{"ok":true,"queued":true}`（客户端会关对局/回主菜单；随后用 `control_state`/`control_net` 确认 `inDuel=false`、`joined=false`，再重新排队）。
+
+**新 build 语义（DUEL_END/掉线复位）**：`/leave` **一进 handler 立即 `NotifyDuelEnded("leave")`**——清 awaiting/prompt/chain、置 `g_duelEnded=true`、`g_seq++` 唤醒等待者，**再**排队 Leave action。所以：
+- **socket 已断（`joined:false` / `closeReason=error|eof`）也能把控制层状态复位**（旧版会卡在 `actionSignal.Wait()`，`/leave` 返回 ok 但 `inDuel/started` 不变）；
+- 对局结束（`STOC_DUEL_END`）后 `inDuel/started` 会正常变 false，**不需要重启客户端**；
+- 复位后 `/state.deadGame` 变 false；若仍是 true → 见 §5.7 死局判定。
 
 **注意**：`leave` 虽然立即生效，但服务端可能仍把本场记为你的离场（与 surrender 的结算不同）；排位连续跑可用它跳过卡死桌、重排下一场。
 
