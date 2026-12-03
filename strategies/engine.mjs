@@ -93,9 +93,9 @@ function listStrategyFiles(dir) {
   return out;
 }
 
-export async function loadStrategies({ force = false } = {}) {
-  const dirs = ['builtin', 'user'].map((d) => path.join(STRATEGY_ROOT, d));
-  const files = dirs.flatMap(listStrategyFiles);
+export async function loadStrategies({ force = false, dirs = ['builtin', 'user'] } = {}) {
+  const roots = dirs.map((d) => (path.isAbsolute(d) ? d : path.join(STRATEGY_ROOT, d)));
+  const files = roots.flatMap(listStrategyFiles);
   const key = files.map((f) => `${f}:${fs.statSync(f).mtimeMs}`).join('|');
   if (!force && key === strategyCache.key) return strategyCache;
 
@@ -108,6 +108,7 @@ export async function loadStrategies({ force = false } = {}) {
       if (!meta.id) { errors.push({ file, error: 'missing meta.id' }); continue; }
       if (typeof mod.evaluate !== 'function') { errors.push({ file, error: 'missing evaluate(ctx)' }); continue; }
       list.push({
+        match: typeof meta.match === 'function' ? meta.match : null,
         id: String(meta.id),
         name: meta.name || meta.id,
         description: meta.description || '',
@@ -218,10 +219,20 @@ function makeMemoryApi(store) {
 }
 
 // ---------------------------------------------------------------- decision
+// Three-state contract for evaluate():
+//   true                     -> ask the LLM
+//   false                    -> filter (do not surface)
+//   undefined / null         -> abstain (no opinion on this window)
+//   {ask:true|false, reason} -> same as above; ask:null also abstains
+// Any other value is treated as an error and fails safe (surface).
 function normalizeResult(r) {
-  if (r === true || r === false) return { ask: r, reason: '' };
-  if (r && typeof r === 'object' && 'ask' in r) return { ask: !!r.ask, reason: String(r.reason || '') };
-  return { ask: null, reason: '' }; // unknown -> ignored
+  if (r === true || r === false) return { vote: r, reason: '' };
+  if (r === undefined || r === null) return { vote: null, abstain: true, reason: '' };
+  if (typeof r === 'object' && 'ask' in r) {
+    if (r.ask === null || r.ask === undefined) return { vote: null, abstain: true, reason: String(r.reason || '') };
+    return { vote: !!r.ask, reason: String(r.reason || '') };
+  }
+  return { vote: undefined, reason: 'evaluate returned an unsupported value' };
 }
 
 function withTimeout(promise, ms) {
@@ -242,9 +253,9 @@ export function strategiesForPrompt(strategies, promptType) {
  * Decide whether to surface this prompt.
  * Returns {ask, reason, mode, results:[{id,result,ms,error,reason}], elapsedMs, configErrors}
  */
-export async function decide({ prompt, state, memory = {}, config }) {
+export async function decide({ prompt, state, memory = {}, config, dirs }) {
   const cfg = config || readConfig();
-  const { list, errors } = await loadStrategies();
+  const { list, errors } = await loadStrategies(dirs ? { dirs } : {});
   const type = promptTypeOf(prompt);
   const windowType = windowTypeOf(prompt);
   const started = Date.now();
@@ -280,6 +291,24 @@ export async function decide({ prompt, state, memory = {}, config }) {
     const ctx = buildContext({ prompt, state, config: cfg, memory: memory, strategyConfig: strategyCfg });
     const ms = Number(s.timeoutMs || cfg.strategyTimeoutMs || 50);
     const t0 = Date.now();
+    // Optional meta.match(ctx): false -> this strategy abstains on the window.
+    if (s.match) {
+      const mr = await withTimeout(s.match(ctx), ms);
+      if (mr && mr.timedOut) {
+        results.push({ id: s.id, result: 'timeout', ms: Date.now() - t0, error: `meta.match timeout>${ms}ms` });
+        if (cfg.failSafeOnStrategyError) { ask = true; reason = reason || `${s.id}: match timeout`; }
+        continue;
+      }
+      if (mr && mr.error) {
+        results.push({ id: s.id, result: 'error', ms: Date.now() - t0, error: String(mr.error?.message || mr.error) });
+        if (cfg.failSafeOnStrategyError) { ask = true; reason = reason || `${s.id}: match error`; }
+        continue;
+      }
+      if (mr && mr.value === false) {
+        results.push({ id: s.id, result: 'abstain', reason: 'meta.match=false', ms: Date.now() - t0 });
+        continue;
+      }
+    }
     let out;
     try {
       out = await withTimeout(s.evaluate(ctx), ms);
@@ -298,19 +327,32 @@ export async function decide({ prompt, state, memory = {}, config }) {
       continue;
     }
     const norm = normalizeResult(out?.value);
-    if (norm.ask === null) {
-      results.push({ id: s.id, result: 'ignore', ms: elapsed, error: 'evaluate returned non-boolean' });
+    if (norm.vote === undefined) {
+      results.push({ id: s.id, result: 'error', ms: elapsed, error: norm.reason || 'invalid result' });
       if (cfg.failSafeOnStrategyError) { ask = true; reason = reason || `${s.id}: invalid result`; }
       continue;
     }
-    results.push({ id: s.id, result: norm.ask, reason: norm.reason, ms: elapsed });
-    if (norm.ask) { ask = true; reason = reason || `${s.id}${norm.reason ? ': ' + norm.reason : ''}`; }
+    if (norm.abstain) {
+      results.push({ id: s.id, result: 'abstain', reason: norm.reason, ms: elapsed });
+      continue;
+    }
+    results.push({ id: s.id, result: norm.vote, reason: norm.reason, ms: elapsed });
+    if (norm.vote) { ask = true; reason = reason || `${s.id}${norm.reason ? ': ' + norm.reason : ''}`; }
   }
 
-  // OR semantics: no strategy saying true -> do not surface
-  if (!results.some((r) => r.result === true) && !results.some((r) => r.result === 'error' || r.result === 'timeout')) {
-    ask = false;
-    reason = reason || 'all claiming strategies voted false';
+  // Tri-state composition:
+  //   any strategy votes true            -> surface
+  //   else any strategy votes false      -> filter
+  //   else (everyone abstained)          -> surface (fail-safe, config.defaultAskWhenUncovered)
+  const failSafe = results.some((r) => r.result === 'error' || r.result === 'timeout');
+  if (!results.some((r) => r.result === true) && !failSafe) {
+    if (results.some((r) => r.result === false)) {
+      ask = false;
+      reason = reason || 'all voting strategies voted false';
+    } else {
+      ask = !!cfg.defaultAskWhenUncovered;
+      reason = reason || 'all strategies abstained';
+    }
   }
 
   return { ask, reason, mode: cfg.mode, type, windowType, results, elapsedMs: Date.now() - started, configErrors: errors, uncovered: false };
@@ -320,8 +362,9 @@ export async function decide({ prompt, state, memory = {}, config }) {
 const stats = { since: new Date().toISOString(), decisions: 0, surfaced: 0, filtered: 0, shadowFiltered: 0, byStrategy: {} };
 
 function bumpStrategy(id, result) {
-  const row = stats.byStrategy[id] || (stats.byStrategy[id] = { true: 0, false: 0, error: 0, timeout: 0, ignore: 0 });
+  const row = stats.byStrategy[id] || (stats.byStrategy[id] = { true: 0, false: 0, abstain: 0, error: 0, timeout: 0, ignore: 0 });
   if (result === true) row.true++; else if (result === false) row.false++;
+  else if (result === 'abstain') row.abstain++;
   else if (result === 'error') row.error++; else if (result === 'timeout') row.timeout++; else row.ignore++;
 }
 

@@ -4,8 +4,8 @@
 // Repeated free-timing windows of the same card (a classic call-count sink) are
 // filtered after the first ask.
 //
-// Disabled by default in strategies/config.json because it can hide a decision
-// the LLM might want; enable it once you trust the pattern.
+// Tri-state: abstains when it has no candidates or is disabled, so it does not
+// veto other strategies.
 export const meta = {
   id: 'dedupe-same-code',
   name: 'Ask once per card code per turn',
@@ -16,9 +16,9 @@ export const meta = {
 
 export function evaluate(ctx) {
   const maxPerTurn = Number(ctx.config.maxPerTurn ?? 1);
-  if (!(maxPerTurn > 0)) return { ask: true, reason: 'maxPerTurn<=0 (disabled)' };
+  if (!(maxPerTurn > 0)) return null;                       // disabled -> abstain
   const codes = ctx.candidates.map((c) => c.code).filter((c) => c);
-  if (!codes.length) return { ask: true, reason: 'no candidates' };
+  if (!codes.length) return null;                            // no candidates -> abstain
 
   const turn = ctx.now.turn;
   let state = ctx.memory.get('state');
